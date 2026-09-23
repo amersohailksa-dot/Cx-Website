@@ -1,0 +1,10 @@
+{
+  "name": "MEP Testing & Commissioning Management System",
+  "description": "Comprehensive MEP testing and commissioning management system with live tracking, ATP activities, CAS schedules, checklists, digital approvals, and mobile site execution.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

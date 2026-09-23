@@ -1,0 +1,303 @@
+export type UserRole = 'admin' | 'team_member';
+
+export type DisciplineType = 'Mechanical' | 'Electrical' | 'ICT';
+export type Discipline = DisciplineType;
+
+export type ATPCode = 'ATP-01' | 'ATP-02' | 'ATP-03' | 'ATP-04' | 'ATP-05';
+export type ATPSubType = 'Cx' | 'TAB' | null;
+
+export type PriorityLevel = 'Critical' | 'High' | 'Medium' | 'Low';
+export type Priority = PriorityLevel;
+
+export type NavTab = string;
+
+export type TaskStatus =
+  | 'Assigned'
+  | 'Accepted'
+  | 'In Progress'
+  | 'Submitted for Review'
+  | 'Completed–Pass'
+  | 'Failed'
+  | 'Reschedule Requested'
+  | 'Rescheduled'
+  | 'Returned for Correction'
+  | 'Retest Required'
+  | 'Retest In Progress'
+  | 'Overdue'
+  | 'Cancelled'
+  | 'Archived';
+
+export interface User {
+  id: string;
+  email: string;
+  username: string;
+  fullName: string;
+  role: UserRole;
+  discipline: DisciplineType | 'All';
+  active: boolean;
+  phone?: string;
+  projectIds?: string[];
+  primaryProjectId?: string;
+  createdAt: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  code: string;
+  description: string;
+  client: string;
+  location: string;
+  status: 'Active' | 'On Hold' | 'Completed' | 'Archived';
+  archived: boolean;
+  startDate: string;
+  targetCompletionDate: string;
+  leadCommissioningAgent?: string;
+  createdAt: string;
+}
+
+export interface BuildingArea {
+  id: string;
+  projectId: string;
+  name: string;
+  code: string;
+  floorCount?: number;
+}
+
+export interface EquipmentTypeDefinition {
+  id: string;
+  discipline: DisciplineType;
+  subDiscipline: string;
+  system: string;
+  name: string;
+  codePrefix: string;
+  defaultQuantity: number;
+  phases: string[]; // e.g. ["IAT", "Pre-Cx", "Cx, TAB", "Interface", "Cause & Effect / IST"]
+}
+
+export interface EquipmentItem {
+  id: string;
+  projectId: string;
+  projectName?: string;
+  buildingId: string;
+  equipmentTypeId: string;
+  typeName?: string;
+  tag: string;
+  name: string;
+  serialNumber: string;
+  discipline: DisciplineType;
+  system: string;
+  location: string;
+  buildingName?: string;
+  floor?: string;
+  atpPhases?: string[];
+  requiredPhases?: string[];
+  status: 'Planned' | 'Testing' | 'Passed' | 'Failed';
+  atpStatusMap?: Record<string, 'Passed' | 'Failed' | 'Testing' | 'Planned'>;
+  passedPhases?: number;
+  totalPhases?: number;
+  progressPercent?: number;
+  createdAt: string;
+}
+
+export interface CASActivity {
+  id: string;
+  projectId: string;
+  equipmentId: string;
+  equipmentTag: string;
+  equipmentName: string;
+  discipline: DisciplineType;
+  system: string;
+  buildingName: string;
+  atpCode: ATPCode;
+  atpSubType: ATPSubType;
+  phaseName: string; // e.g., "Installation Acceptance", "Pre-Commissioning", "Cx", "TAB", "Interface", "IST"
+  activityNumber?: string;
+  description?: string;
+  plannedStartDate?: string;
+  plannedFinishDate?: string;
+  plannedDurationDays?: number;
+  plannedDate: string;
+  status: 'Planned' | 'Assigned' | 'In Progress' | 'Submitted' | 'Approved Pass' | 'Approved Fail';
+  activeAssignmentId?: string;
+  createdAt: string;
+}
+
+export interface ChecklistItem {
+  id: string;
+  itemNo?: number;
+  itemNumber?: string | number;
+  order?: number;
+  section?: string;
+  description: string;
+  acceptanceCriteria: string;
+  responseType:
+    | 'pass_fail_na'
+    | 'measurement'
+    | 'both'
+    | 'boolean'
+    | 'PassFail'
+    | 'Both'
+    | 'Measurement'
+    | 'Pass/Fail';
+  unit?: string;
+  minValue?: number;
+  maxValue?: number;
+  required?: boolean;
+  mandatory?: boolean;
+}
+
+export interface Checklist {
+  id: string;
+  code: string;
+  title: string;
+  discipline: DisciplineType;
+  atpCode: ATPCode;
+  atpSubType?: ATPSubType;
+  equipmentTypeName: string;
+  revision: string;
+  archived: boolean;
+  items: ChecklistItem[];
+  createdByName?: string;
+  createdByUserId?: string;
+  createdAt: string;
+}
+
+export interface Attachment {
+  id: string;
+  name: string;
+  url: string;
+  type: string;
+  sizeBytes: number;
+  caption?: string;
+  uploadedAt: string;
+}
+
+export interface TaskAssignment {
+  id: string;
+  projectId: string;
+  projectName: string;
+  buildingId: string;
+  buildingName: string;
+  discipline: DisciplineType;
+  system: string;
+  equipmentId: string;
+  equipmentTag: string;
+  equipmentName: string;
+  casActivityId: string;
+  location?: string;
+  atpCode: ATPCode;
+  atpSubType: ATPSubType;
+  taskTitle?: string;
+  checklistId: string;
+  checklistTitle: string;
+  assignedToUserId: string;
+  assignedToName: string;
+  assignedByUserId: string;
+  scheduledDate: string;
+  scheduledTime: string;
+  durationMinutes: number;
+  priority: PriorityLevel;
+  instructions: string;
+  status: TaskStatus;
+  active: boolean;
+  attachments?: Attachment[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChecklistResponseValue {
+  itemId: string;
+  result: 'Pass' | 'Fail' | 'N/A';
+  measuredValue?: number | string;
+  remarks?: string;
+}
+
+export interface TestExecution {
+  id: string;
+  assignmentId: string;
+  equipmentId: string;
+  equipmentTag: string;
+  userId: string;
+  userName: string;
+  startedAt: string;
+  completedAt?: string;
+  status: 'Draft' | 'Submitted' | 'Approved' | 'Rejected';
+  checklistResponses: ChecklistResponseValue[];
+  measurementsSummary?: string;
+  generalRemarks: string;
+  proposedResult: 'Pass' | 'Fail' | 'Reschedule';
+  photos: Attachment[]; // Minimum 3 site photos required
+  documents: Attachment[];
+  submittedAt?: string;
+}
+
+export interface AdminApproval {
+  id: string;
+  executionId: string;
+  assignmentId: string;
+  equipmentId: string;
+  adminUserId: string;
+  adminName: string;
+  decision: 'Approve–Pass' | 'Approve–Fail' | 'Reschedule' | 'Return for Correction';
+  remarks: string;
+  failureReason?: string;
+  correctiveAction?: string;
+  retestAssignmentId?: string;
+  newScheduledDate?: string;
+  approvedAt: string;
+}
+
+export interface NotificationItem {
+  id: string;
+  userId: string;
+  title: string;
+  message: string;
+  type: 'assignment' | 'submission' | 'approval' | 'retest' | 'overdue' | 'system';
+  link?: string;
+  assignmentId?: string;
+  read: boolean;
+  createdAt: string;
+}
+
+export type Notification = NotificationItem;
+
+export interface AuditLogEntry {
+  id: string;
+  userId: string;
+  username: string;
+  userUsername?: string;
+  role: UserRole;
+  action: string;
+  entityType: string;
+  entityId: string;
+  details: string;
+  timestamp: string;
+}
+
+export interface DashboardMetrics {
+  totalProjects: number;
+  totalPlannedActivities: number;
+  totalAssigned: number;
+  totalInProgress: number;
+  totalSubmittedForReview: number;
+  totalApprovedPass: number;
+  totalApprovedFail: number;
+  totalPending: number;
+  totalRescheduled: number;
+  totalRetestRequired: number;
+  totalOverdue: number;
+  totalCriticalHigh: number;
+  todayTests: number;
+  overallCompletionPercentage: number;
+  disciplineBreakdown: {
+    discipline: DisciplineType;
+    totalActivities: number;
+    assigned: number;
+    inProgress: number;
+    submitted: number;
+    approvedPass: number;
+    approvedFail: number;
+    completionPercentage: number;
+  }[];
+}

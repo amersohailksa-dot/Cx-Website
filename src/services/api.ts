@@ -1,0 +1,360 @@
+import {
+  AdminApproval,
+  AuditLogEntry,
+  CASActivity,
+  Checklist,
+  DashboardMetrics,
+  EquipmentItem,
+  NotificationItem,
+  Project,
+  TaskAssignment,
+  TestExecution,
+  User,
+} from '../types';
+
+const TOKEN_KEY = 'mep_session_token';
+
+class ApiService {
+  private getToken(): string | null {
+    return sessionStorage.getItem(TOKEN_KEY);
+  }
+
+  public setToken(token: string) {
+    sessionStorage.setItem(TOKEN_KEY, token);
+  }
+
+  public clearToken() {
+    sessionStorage.removeItem(TOKEN_KEY);
+  }
+
+  private async request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+    const token = this.getToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(options.headers as Record<string, string>),
+    };
+
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    const response = await fetch(endpoint, {
+      ...options,
+      headers,
+    });
+
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({ error: response.statusText }));
+      throw new Error(errData.error || `HTTP Error ${response.status}`);
+    }
+
+    return response.json();
+  }
+
+  // Auth
+  public async login(identifier: string, password: string): Promise<{ token: string; user: User }> {
+    const data = await this.request<{ token: string; user: User }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ identifier, password }),
+    });
+    this.setToken(data.token);
+    return data;
+  }
+
+  public hasToken(): boolean {
+    return !!this.getToken();
+  }
+
+  public async getMe(): Promise<{ user: User | null }> {
+    if (!this.getToken()) {
+      return { user: null };
+    }
+    return this.request<{ user: User }>('/api/auth/me');
+  }
+
+  public async logout(): Promise<void> {
+    try {
+      await this.request('/api/auth/logout', { method: 'POST' });
+    } finally {
+      this.clearToken();
+    }
+  }
+
+  // Dashboard
+  public async getDashboardMetrics(projectId?: string): Promise<DashboardMetrics> {
+    const url = projectId ? `/api/dashboard/metrics?projectId=${projectId}` : '/api/dashboard/metrics';
+    return this.request<DashboardMetrics>(url);
+  }
+
+  // Projects & Buildings
+  public async getProjects(): Promise<Project[]> {
+    return this.request<Project[]>('/api/projects');
+  }
+
+  public async createProject(data: Partial<Project> & { buildingName?: string }): Promise<Project> {
+    return this.request<Project>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  public async updateProject(id: string, data: Partial<Project>): Promise<Project> {
+    return this.request<Project>(`/api/projects/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  public async deleteProject(id: string): Promise<{ success: boolean; message: string }> {
+    return this.request<{ success: boolean; message: string }>(`/api/projects/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public async getBuildings(projectId?: string): Promise<any[]> {
+    const url = projectId ? `/api/buildings?projectId=${projectId}` : '/api/buildings';
+    return this.request<any[]>(url);
+  }
+
+  // Equipment
+  public async getEquipment(params?: { projectId?: string; discipline?: string; search?: string }): Promise<EquipmentItem[]> {
+    const q = new URLSearchParams();
+    if (params?.projectId) q.set('projectId', params.projectId);
+    if (params?.discipline) q.set('discipline', params.discipline);
+    if (params?.search) q.set('search', params.search);
+    return this.request<EquipmentItem[]>(`/api/equipment?${q.toString()}`);
+  }
+
+  public async getEquipmentDetails(id: string): Promise<{ equipment: EquipmentItem; cas: CASActivity[]; assignments: TaskAssignment[] }> {
+    return this.request<{ equipment: EquipmentItem; cas: CASActivity[]; assignments: TaskAssignment[] }>(`/api/equipment/${id}`);
+  }
+
+  // CAS Activities
+  public async getCASActivities(params?: {
+    projectId?: string;
+    discipline?: string;
+    atpCode?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ items: CASActivity[]; total: number }> {
+    const q = new URLSearchParams();
+    if (params?.projectId) q.set('projectId', params.projectId);
+    if (params?.discipline) q.set('discipline', params.discipline);
+    if (params?.atpCode) q.set('atpCode', params.atpCode);
+    if (params?.search) q.set('search', params.search);
+    if (params?.limit) q.set('limit', String(params.limit));
+    if (params?.offset) q.set('offset', String(params.offset));
+    return this.request<{ items: CASActivity[]; total: number }>(`/api/cas-activities?${q.toString()}`);
+  }
+
+  public async createCASActivity(data: any): Promise<CASActivity> {
+    return this.request<CASActivity>('/api/cas-activities', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  public async updateCASActivity(id: string, data: any): Promise<CASActivity> {
+    return this.request<CASActivity>(`/api/cas-activities/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  public async deleteCASActivity(id: string): Promise<{ success: boolean; message: string }> {
+    return this.request<{ success: boolean; message: string }>(`/api/cas-activities/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public async importCASActivities(activities: any[]): Promise<{ addedCount: number; duplicateCount: number }> {
+    return this.request<{ addedCount: number; duplicateCount: number }>('/api/cas-activities/import', {
+      method: 'POST',
+      body: JSON.stringify({ activities }),
+    });
+  }
+
+  // Assignments
+  public async getAssignments(params?: { status?: string; discipline?: string }): Promise<TaskAssignment[]> {
+    const q = new URLSearchParams();
+    if (params?.status) q.set('status', params.status);
+    if (params?.discipline) q.set('discipline', params.discipline);
+    return this.request<TaskAssignment[]>(`/api/assignments?${q.toString()}`);
+  }
+
+  public async getAssignmentDetails(id: string): Promise<{
+    assignment: TaskAssignment;
+    execution?: TestExecution;
+    checklist?: Checklist;
+    approval?: AdminApproval;
+  }> {
+    return this.request<{
+      assignment: TaskAssignment;
+      execution?: TestExecution;
+      checklist?: Checklist;
+      approval?: AdminApproval;
+    }>(`/api/assignments/${id}`);
+  }
+
+  public async createAssignment(data: any): Promise<TaskAssignment> {
+    return this.request<TaskAssignment>('/api/assignments', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  public async updateAssignment(id: string, updates: Partial<TaskAssignment>): Promise<TaskAssignment> {
+    return this.request<TaskAssignment>(`/api/assignments/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    });
+  }
+
+  public async deleteAssignment(id: string): Promise<{ success: boolean; message: string }> {
+    return this.request<{ success: boolean; message: string }>(`/api/assignments/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public async reassignAssignment(id: string, newUserId: string, remarks?: string): Promise<TaskAssignment> {
+    return this.request<TaskAssignment>(`/api/assignments/${id}/reassign`, {
+      method: 'POST',
+      body: JSON.stringify({ newUserId, remarks }),
+    });
+  }
+
+  public async acceptAssignment(id: string): Promise<TaskAssignment> {
+    return this.request<TaskAssignment>(`/api/assignments/${id}/accept`, {
+      method: 'POST',
+    });
+  }
+
+  public async startTest(id: string): Promise<{ assignment: TaskAssignment; execution: TestExecution }> {
+    return this.request<{ assignment: TaskAssignment; execution: TestExecution }>(`/api/assignments/${id}/start`, {
+      method: 'POST',
+    });
+  }
+
+  public async submitTest(
+    id: string,
+    data: {
+      checklistResponses: any[];
+      measurementsSummary?: string;
+      generalRemarks: string;
+      proposedResult: 'Pass' | 'Fail' | 'Reschedule';
+      photos: any[];
+      documents: any[];
+    }
+  ): Promise<{ assignment: TaskAssignment; execution: TestExecution }> {
+    return this.request<{ assignment: TaskAssignment; execution: TestExecution }>(`/api/assignments/${id}/submit`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  // Approvals
+  public async decideApproval(data: {
+    assignmentId: string;
+    decision: 'Approve–Pass' | 'Approve–Fail' | 'Reschedule' | 'Return for Correction';
+    remarks: string;
+    failureReason?: string;
+    correctiveAction?: string;
+    createRetest?: boolean;
+    newScheduledDate?: string;
+    newScheduledTime?: string;
+  }): Promise<{ approval: AdminApproval; assignment: TaskAssignment; retestAssignment?: TaskAssignment }> {
+    return this.request<{ approval: AdminApproval; assignment: TaskAssignment; retestAssignment?: TaskAssignment }>(
+      '/api/approvals/decide',
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    );
+  }
+
+  // Checklists
+  public async getChecklists(): Promise<Checklist[]> {
+    return this.request<Checklist[]>('/api/checklists');
+  }
+
+  public async createChecklist(data: any): Promise<Checklist> {
+    return this.request<Checklist>('/api/checklists', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  public async updateChecklist(id: string, updates: Partial<Checklist>): Promise<Checklist> {
+    return this.request<Checklist>(`/api/checklists/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    });
+  }
+
+  public async deleteChecklist(id: string): Promise<{ success: boolean; message: string }> {
+    return this.request<{ success: boolean; message: string }>(`/api/checklists/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // Team
+  public async getUsers(projectId?: string): Promise<User[]> {
+    const q = projectId && projectId !== 'All' ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    return this.request<User[]>(`/api/users${q}`);
+  }
+
+  public async createTeamMember(data: any): Promise<User> {
+    return this.request<User>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  public async updateUserStatus(userId: string, active: boolean): Promise<User> {
+    return this.request<User>(`/api/users/${userId}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ active }),
+    });
+  }
+
+  public async updateUser(userId: string, data: Partial<User>): Promise<User> {
+    return this.request<User>(`/api/users/${userId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    });
+  }
+
+  public async deleteUser(userId: string): Promise<{ success: boolean; message: string }> {
+    return this.request<{ success: boolean; message: string }>(`/api/users/${userId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public async resetPassword(userId: string, newPassword: string): Promise<{ success: boolean; message: string }> {
+    return this.request<{ success: boolean; message: string }>(`/api/users/${userId}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ newPassword }),
+    });
+  }
+
+  // Notifications
+  public async getNotifications(): Promise<NotificationItem[]> {
+    return this.request<NotificationItem[]>('/api/notifications');
+  }
+
+  public async markNotificationRead(id: string): Promise<void> {
+    await this.request(`/api/notifications/${id}/read`, { method: 'POST' });
+  }
+
+  public async markAllNotificationsRead(): Promise<void> {
+    await this.request('/api/notifications/read-all', { method: 'POST' });
+  }
+
+  // Audit Log
+  public async getAuditLog(limit = 100): Promise<AuditLogEntry[]> {
+    return this.request<AuditLogEntry[]>(`/api/audit-log?limit=${limit}`);
+  }
+}
+
+export const api = new ApiService();
