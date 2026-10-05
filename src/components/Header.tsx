@@ -21,7 +21,7 @@ import { useAuth } from '../context/AuthContext';
 import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
 import { ThemeName } from '../types';
-import { THEMES_LIST, getThemeConfig, applyTheme } from '../utils/theme';
+import { THEMES_LIST, getThemeConfig, applyTheme, saveUserThemePermanently } from '../utils/theme';
 
 interface HeaderProps {
   currentTab: string;
@@ -120,10 +120,13 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, setCurrentTab, onOpe
   }, [projectMenuOpen, profileOpen, themeOpen]);
 
   const handleSwitchTheme = (newTheme: ThemeName) => {
-    applyTheme(newTheme);
     setCurrentTheme(newTheme);
     setThemeOpen(false);
-    api.updateUserSettings({ theme: newTheme }).catch((err) => console.warn('Auto-save theme notice:', err));
+    if (user?.id) {
+      saveUserThemePermanently(user.id, newTheme).catch((err) => console.warn('Save user theme notice:', err));
+    } else {
+      applyTheme(newTheme);
+    }
     broadcastRefresh();
   };
 

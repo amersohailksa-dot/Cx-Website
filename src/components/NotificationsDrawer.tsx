@@ -99,6 +99,13 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
 
                   <p className="text-slate-300 leading-relaxed">{n.message}</p>
 
+                  {(n.adminComment || n.comment) && !n.message.includes(n.adminComment || n.comment || '') && (
+                    <div className="mt-1.5 bg-black/50 border border-amber-500/30 rounded-lg p-2 text-[11px] text-amber-200">
+                      <span className="font-semibold text-amber-400 block mb-0.5 font-mono text-[10px] uppercase">Admin Comment:</span>
+                      {n.adminComment || n.comment}
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between pt-1 text-[10px] font-mono text-slate-500">
                     <span className="capitalize">{n.type} Alert</span>
                     {n.assignmentId && (

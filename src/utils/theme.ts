@@ -1,3 +1,6 @@
+import { doc, setDoc } from 'firebase/firestore';
+import { db } from '../services/firebase';
+import { api } from '../services/api';
 import { ThemeName } from '../types';
 
 export type { ThemeName };
@@ -270,5 +273,44 @@ export function initThemeAndPreferences(): void {
     applyCompactMode(savedCompact);
   } catch {
     applyTheme('slate');
+  }
+}
+
+/**
+ * Permanently saves the selected theme to the authenticated user's Firestore document.
+ * Firestore is the permanent source of truth for the user's selected theme.
+ * Updates the existing document in Firestore with merge: true to avoid creating duplicates.
+ */
+export async function saveUserThemePermanently(userId: string, themeName: ThemeName): Promise<void> {
+  if (!userId) return;
+
+  // 1. Immediately apply theme visually and update local state
+  applyTheme(themeName);
+
+  // 2. Update existing user document in Firestore: /users/{userId}
+  try {
+    const userRef = doc(db, 'users', userId);
+    await setDoc(userRef, { theme: themeName }, { merge: true });
+  } catch (err) {
+    console.warn('[Firestore] Notice updating theme in users collection:', err);
+  }
+
+  // 3. Update existing userSettings document in Firestore: /userSettings/{userId}
+  try {
+    const settingsRef = doc(db, 'userSettings', userId);
+    await setDoc(
+      settingsRef,
+      { userId, theme: themeName, updatedAt: new Date().toISOString() },
+      { merge: true }
+    );
+  } catch (err) {
+    console.warn('[Firestore] Notice updating theme in userSettings collection:', err);
+  }
+
+  // 4. Update server database state so Express memory & backup file stay synchronized
+  try {
+    await api.updateUserSettings({ theme: themeName });
+  } catch (err) {
+    console.warn('[API] Notice updating user settings on server:', err);
   }
 }

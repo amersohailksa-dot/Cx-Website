@@ -206,6 +206,15 @@ class DatabaseService {
       if (!this.db.activeSessions) this.db.activeSessions = {};
       if (!this.db.isInitialized) this.db.isInitialized = true;
 
+      // Bidirectional theme synchronization across user records and userSettings
+      for (const u of this.db.users) {
+        if (u.theme && (!this.db.userSettings[u.id] || !this.db.userSettings[u.id].theme)) {
+          this.getUserSettings(u.id).theme = u.theme;
+        } else if (this.db.userSettings[u.id]?.theme && !u.theme) {
+          u.theme = this.db.userSettings[u.id].theme;
+        }
+      }
+
       // Deduplicate equipment dictionary to ensure single clean unit in scope
       await this.deduplicateEquipment();
 
@@ -2064,9 +2073,19 @@ class DatabaseService {
         'approval'
       );
     } else if (data.decision === 'Approve–Fail') {
+      const comment = data.remarks?.trim()
+        ? data.remarks.trim()
+        : [data.failureReason, data.correctiveAction ? `Corrective Action: ${data.correctiveAction}` : '']
+            .filter(Boolean)
+            .join('. ');
+
       asg.status = 'Failed';
       asg.active = false;
       asg.updatedAt = now;
+      asg.adminComment = comment;
+      asg.adminFeedback = comment;
+      asg.adminApprovalId = approval.id;
+      asg.returnedAt = now;
 
       if (cas) {
         cas.status = 'Approved Fail';
@@ -2082,6 +2101,8 @@ class DatabaseService {
       }
       if (exec) {
         exec.status = 'Rejected';
+        exec.adminComment = comment;
+        exec.adminFeedback = comment;
         firestoreService.saveExecution(exec).catch((err) => console.error('[Firestore] Error saving exec on fail:', err));
       }
 
@@ -2114,6 +2135,10 @@ class DatabaseService {
           durationMinutes: asg.durationMinutes,
           priority: 'Critical',
           instructions: `RETEST REQUIRED: ${data.failureReason || ''} Corrective Action: ${data.correctiveAction || ''}`,
+          adminComment: comment,
+          adminFeedback: comment,
+          adminApprovalId: approval.id,
+          returnedAt: now,
           status: 'Retest In Progress',
           active: true,
           createdAt: now,
@@ -2127,9 +2152,12 @@ class DatabaseService {
 
       this.notifyUser(
         asg.assignedToUserId,
-        'Test Result: Failed',
-        `Test for ${asg.equipmentTag} (${asg.atpCode}) was evaluated as FAIL. Reason: ${data.failureReason || 'Non-compliance'}`,
-        'approval'
+        'Test Result: Retest Required (Failed)',
+        `Test for ${asg.equipmentTag} (${asg.atpCode}) was evaluated as FAIL. Reason: ${data.failureReason || comment}`,
+        'approval',
+        retestAssignment?.id || asg.id,
+        comment,
+        `nt-approval-${approval.id}`
       );
     } else if (data.decision === 'Reschedule') {
       asg.status = 'Rescheduled';
@@ -2145,21 +2173,35 @@ class DatabaseService {
         asg.assignedToUserId,
         'Test Rescheduled',
         `Test for ${asg.equipmentTag} (${asg.atpCode}) has been rescheduled to ${asg.scheduledDate} at ${asg.scheduledTime}.`,
-        'retest'
+        'retest',
+        asg.id,
+        data.remarks,
+        `nt-approval-${approval.id}`
       );
     } else if (data.decision === 'Return for Correction') {
+      const comment = data.remarks?.trim() || 'Evidence returned for correction and verification revisions.';
       asg.status = 'Returned for Correction';
       asg.updatedAt = now;
+      asg.adminComment = comment;
+      asg.adminFeedback = comment;
+      asg.adminApprovalId = approval.id;
+      asg.returnedAt = now;
 
       if (exec) {
         exec.status = 'Draft';
+        exec.adminComment = comment;
+        exec.adminFeedback = comment;
+        firestoreService.saveExecution(exec).catch((err) => console.error('[Firestore] Error saving exec on return:', err));
       }
 
       this.notifyUser(
         asg.assignedToUserId,
         'Test Returned for Correction',
-        `Evidence for ${asg.equipmentTag} was returned for correction. Remarks: ${data.remarks}`,
-        'approval'
+        `Evidence for ${asg.equipmentTag} was returned for correction. Remarks: ${comment}`,
+        'approval',
+        asg.id,
+        comment,
+        `nt-approval-${approval.id}`
       );
     }
 
@@ -2202,21 +2244,42 @@ class DatabaseService {
         createdAt: now,
       };
       this.db.notifications.unshift(nt);
+      firestoreService.saveNotification(nt).catch((err) => console.error('[Firestore] Error saving admin notification:', err));
     }
   }
 
-  private notifyUser(userId: string, title: string, message: string, type: NotificationItem['type']) {
+  private notifyUser(
+    userId: string,
+    title: string,
+    message: string,
+    type: NotificationItem['type'],
+    assignmentId?: string,
+    comment?: string,
+    customId?: string
+  ) {
+    const id = customId || `nt-${Date.now()}-${Math.floor(Math.random() * 100)}`;
     const nt: NotificationItem = {
-      id: `nt-${Date.now()}-${Math.floor(Math.random() * 100)}`,
+      id,
       userId,
       title,
       message,
       type,
       link: '/tasks',
+      assignmentId,
+      comment,
+      adminComment: comment,
       read: false,
       createdAt: new Date().toISOString(),
     };
-    this.db.notifications.unshift(nt);
+    // Avoid duplicate notifications in memory
+    const existingIdx = this.db.notifications.findIndex((n) => n.id === id);
+    if (existingIdx !== -1) {
+      this.db.notifications[existingIdx] = nt;
+    } else {
+      this.db.notifications.unshift(nt);
+    }
+    // Permanent persistence to Google Cloud Firestore
+    firestoreService.saveNotification(nt).catch((err) => console.error('[Firestore] Error saving notification to Firestore:', err));
   }
 
   public getNotificationsForUser(userId: string): NotificationItem[] {
@@ -2550,7 +2613,18 @@ class DatabaseService {
             this.db.checklists.find((c) => c.atpCode === asg.atpCode) ||
             this.db.checklists[0];
     }
-    const app = this.db.approvals.find((a) => a.assignmentId === id);
+    const app = this.db.approvals.find((a) => a.assignmentId === id || a.retestAssignmentId === id);
+
+    // Ensure adminComment on assignment matches approval remarks if not already set
+    if (app && (!asg.adminComment || asg.adminComment.trim() === '')) {
+      const comment = app.remarks || app.failureReason || '';
+      if (comment) {
+        asg.adminComment = comment;
+        asg.adminFeedback = comment;
+        asg.adminApprovalId = app.id;
+      }
+    }
+
     return { assignment: asg, execution: exec, checklist: chk, approval: app };
   }
 

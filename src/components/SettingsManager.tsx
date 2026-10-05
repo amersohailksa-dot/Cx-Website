@@ -30,7 +30,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { api } from '../services/api';
 import { Discipline, PriorityLevel, SystemSettings, UserSettings, ThemeName } from '../types';
-import { applyCompactMode, applyTheme, THEMES_LIST, getThemeConfig } from '../utils/theme';
+import { applyCompactMode, applyTheme, THEMES_LIST, getThemeConfig, saveUserThemePermanently } from '../utils/theme';
 
 export const SettingsManager: React.FC = () => {
   const { user, projects, broadcastRefresh, setSelectedProjectId } = useAuth();
@@ -110,15 +110,16 @@ export const SettingsManager: React.FC = () => {
 
   // Live execution handler for Theme changes
   const handleLiveThemeChange = (newTheme: ThemeName) => {
-    applyTheme(newTheme);
     setUserSettings((prev) => ({ ...prev, theme: newTheme }));
     const cfg = getThemeConfig(newTheme);
     setSaveSuccess(`Live Executed: Theme switched to ${cfg.name} (${cfg.badge}).`);
 
-    // Auto-save user setting to backend so it stays persistent
-    api
-      .updateUserSettings({ ...userSettings, theme: newTheme })
-      .catch((err) => console.warn('Live theme auto-save notice:', err));
+    // Auto-save user setting to Firestore so it stays permanently persistent
+    if (user?.id) {
+      saveUserThemePermanently(user.id, newTheme).catch((err) => console.warn('Live theme auto-save notice:', err));
+    } else {
+      applyTheme(newTheme);
+    }
 
     setTimeout(() => setSaveSuccess(null), 3500);
   };
@@ -144,6 +145,9 @@ export const SettingsManager: React.FC = () => {
     setErrorMessage(null);
 
     try {
+      if (user?.id && userSettings.theme) {
+        await saveUserThemePermanently(user.id, userSettings.theme);
+      }
       const updated = await api.updateUserSettings(userSettings);
       setUserSettings(updated);
 

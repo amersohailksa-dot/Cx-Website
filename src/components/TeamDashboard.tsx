@@ -326,6 +326,19 @@ export const TeamDashboard: React.FC<TeamDashboardProps> = ({ onOpenExecution, o
                       : `Execute ${task.atpCode} verification per project IFC specifications and standard digital protocol. Record measured values and site photographic evidence.`}
                   </p>
                 </div>
+
+                {/* Prominent Admin Comment for Retest / Return */}
+                {task.adminComment && (
+                  <div className="mt-2.5 rounded-xl border border-red-500/40 bg-red-950/40 p-2.5 ring-1 ring-red-500/20">
+                    <div className="flex items-center space-x-1.5 text-[10px] font-bold uppercase tracking-wider text-red-400 font-mono mb-1">
+                      <AlertCircle className="h-3 w-3 shrink-0" />
+                      <span>Admin Reviewer Directive</span>
+                    </div>
+                    <p className="text-xs text-amber-200 leading-relaxed font-medium bg-black/30 p-2 rounded-lg border border-amber-500/20">
+                      {task.adminComment}
+                    </p>
+                  </div>
+                )}
               </div>
 
               {/* Status & Actions Footer */}

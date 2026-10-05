@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Camera,
   Check,
   CheckCircle2,
@@ -9,6 +10,7 @@ import {
   FileText,
   Image as ImageIcon,
   Info,
+  MessageSquare,
   Plus,
   Sparkles,
   Trash2,
@@ -17,9 +19,12 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { doc, onSnapshot } from 'firebase/firestore';
+import { db } from '../services/firebase';
 import { useAuth } from '../context/AuthContext';
+import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
-import { Attachment, Checklist, ChecklistItem, ChecklistResponseValue, TaskAssignment, TestExecution } from '../types';
+import { AdminApproval, Attachment, Checklist, ChecklistItem, ChecklistResponseValue, TaskAssignment, TestExecution } from '../types';
 
 interface TestExecutionModalProps {
   assignmentId: string;
@@ -29,6 +34,7 @@ interface TestExecutionModalProps {
 
 export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignmentId, onClose, onSuccess }) => {
   const { broadcastRefresh } = useAuth();
+  const { approvals: liveApprovals, tasks: liveTasks } = useRealtime();
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -36,6 +42,7 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
   const [assignment, setAssignment] = useState<TaskAssignment | null>(null);
   const [checklist, setChecklist] = useState<Checklist | null>(null);
   const [execution, setExecution] = useState<TestExecution | null>(null);
+  const [approval, setApproval] = useState<AdminApproval | null>(null);
 
   // Form State
   const [responses, setResponses] = useState<Record<string, { result: 'Pass' | 'Fail' | 'N/A'; measuredValue?: string; remarks?: string }>>({});
@@ -44,7 +51,7 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
   const [photos, setPhotos] = useState<Attachment[]>([]);
   const [documents, setDocuments] = useState<Attachment[]>([]);
 
-  // Load Task & Checklist Details
+  // Load Task, Checklist & Approval Details
   useEffect(() => {
     const fetchData = async () => {
       try {
@@ -52,6 +59,7 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
         const data = await api.getAssignmentDetails(assignmentId);
         setAssignment(data.assignment);
         setExecution(data.execution || null);
+        setApproval(data.approval || null);
 
         let chk = data.checklist;
         if (!chk || !chk.items || chk.items.length === 0) {
@@ -151,6 +159,49 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
 
     fetchData();
   }, [assignmentId]);
+
+  // Real-time synchronization directly from Firestore document
+  useEffect(() => {
+    if (!assignmentId) return;
+
+    // 1. Direct Firestore onSnapshot listener for this assignment
+    const asgRef = doc(db, 'assignments', assignmentId);
+    const unsub = onSnapshot(
+      asgRef,
+      (snapshot) => {
+        if (snapshot.exists()) {
+          const liveData = snapshot.data() as TaskAssignment;
+          setAssignment((prev) => (prev ? { ...prev, ...liveData } : liveData));
+        }
+      },
+      (err) => {
+        console.warn('[Firestore] TestExecutionModal live assignment listener notice:', err);
+      }
+    );
+
+    return () => unsub();
+  }, [assignmentId]);
+
+  // Sync with live approvals & tasks from RealtimeContext
+  useEffect(() => {
+    if (!assignmentId) return;
+
+    if (liveTasks && liveTasks.length > 0) {
+      const matchTask = liveTasks.find((t) => t.id === assignmentId);
+      if (matchTask) {
+        setAssignment((prev) => (prev ? { ...prev, ...matchTask } : matchTask));
+      }
+    }
+
+    if (liveApprovals && liveApprovals.length > 0) {
+      const matchAppr = liveApprovals.find(
+        (a) => a.assignmentId === assignmentId || a.retestAssignmentId === assignmentId
+      );
+      if (matchAppr) {
+        setApproval(matchAppr);
+      }
+    }
+  }, [liveTasks, liveApprovals, assignmentId]);
 
   const handleResponseChange = (itemId: string, field: 'result' | 'measuredValue' | 'remarks', value: any) => {
     setResponses((prev) => ({
@@ -378,6 +429,81 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
               <AlertCircle className="h-4 w-4 text-red-400 shrink-0 mt-0.5" />
               <div>
                 <strong>Validation Notice:</strong> {error}
+              </div>
+            </div>
+          )}
+
+          {/* Dedicated Admin Review & Retesting Feedback Section */}
+          {(assignment?.adminComment ||
+            approval?.remarks ||
+            approval?.failureReason ||
+            assignment?.status === 'Returned for Correction' ||
+            assignment?.status === 'Retest Required' ||
+            assignment?.status === 'Retest In Progress') && (
+            <div className="rounded-xl border border-red-500/50 bg-gradient-to-r from-red-950/60 via-slate-900/90 to-amber-950/50 p-4 shadow-lg ring-1 ring-red-500/30">
+              <div className="flex items-center justify-between border-b border-red-500/30 pb-2 mb-3">
+                <div className="flex items-center space-x-2 text-red-400">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-red-400 animate-pulse" />
+                  <span className="font-mono text-xs font-bold uppercase tracking-wider text-red-300">
+                    Official Admin Review &amp; Retesting Directive
+                  </span>
+                </div>
+                <span className="rounded bg-red-900/50 px-2 py-0.5 text-[10px] font-bold text-red-200 border border-red-700/60 uppercase">
+                  {assignment?.status}
+                </span>
+              </div>
+
+              <div className="space-y-2.5">
+                <div className="flex items-start space-x-2.5">
+                  <MessageSquare className="h-4 w-4 text-amber-400 shrink-0 mt-1" />
+                  <div className="flex-1">
+                    <p className="text-xs font-bold text-white mb-1">
+                      Admin Reviewer Comment / Return Reason:
+                    </p>
+                    <p className="text-xs text-amber-200 leading-relaxed bg-black/50 p-3 rounded-lg border border-amber-500/40 font-sans whitespace-pre-wrap selection:bg-amber-500 selection:text-black">
+                      {assignment?.adminComment ||
+                        approval?.remarks ||
+                        approval?.failureReason ||
+                        'Evidence was returned for correction. Please update the test criteria, attach required site photos, and resubmit for formal review.'}
+                    </p>
+                  </div>
+                </div>
+
+                {(approval?.failureReason || approval?.correctiveAction) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] pt-1 border-t border-red-500/20">
+                    {approval.failureReason && (
+                      <div className="rounded bg-black/40 p-2.5 border border-red-900/40">
+                        <span className="text-red-400 font-semibold block mb-0.5 font-mono text-[10px] uppercase">
+                          Identified Non-Compliance:
+                        </span>
+                        <span className="text-slate-200">{approval.failureReason}</span>
+                      </div>
+                    )}
+                    {approval.correctiveAction && (
+                      <div className="rounded bg-black/40 p-2.5 border border-emerald-900/40">
+                        <span className="text-emerald-400 font-semibold block mb-0.5 font-mono text-[10px] uppercase">
+                          Mandatory Corrective Action:
+                        </span>
+                        <span className="text-slate-200">{approval.correctiveAction}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between pt-1 text-[10px] font-mono text-slate-400">
+                  <span>
+                    Reviewed by:{' '}
+                    <strong className="text-slate-200">
+                      {approval?.adminName || 'Amersohail (Administrator)'}
+                    </strong>
+                  </span>
+                  {(approval?.approvedAt || assignment?.returnedAt) && (
+                    <span>
+                      Directive timestamp:{' '}
+                      {new Date(approval?.approvedAt || assignment?.returnedAt || '').toLocaleString()}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
           )}

@@ -1,6 +1,8 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
+import { doc, getDoc, onSnapshot } from 'firebase/firestore';
+import { db } from '../services/firebase';
 import { api } from '../services/api';
-import { NotificationItem, Project, User } from '../types';
+import { NotificationItem, Project, User, ThemeName } from '../types';
 import { applyCompactMode, applyTheme } from '../utils/theme';
 
 interface AuthContextType {
@@ -93,12 +95,38 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           } else if (res.user.role !== 'admin' && res.user.projectIds && res.user.projectIds.length > 0) {
             setSelectedProjectIdState(res.user.projectIds[0]);
           }
-          if (res.user.theme) {
-            applyTheme(res.user.theme);
+
+          // Authoritative source of truth: Read saved theme directly from Firestore
+          let firestoreTheme: ThemeName | null = null;
+          try {
+            const userSnap = await getDoc(doc(db, 'users', res.user.id));
+            if (userSnap.exists()) {
+              const uData = userSnap.data();
+              if (uData?.theme) {
+                firestoreTheme = uData.theme as ThemeName;
+              }
+            }
+            if (!firestoreTheme) {
+              const settingsSnap = await getDoc(doc(db, 'userSettings', res.user.id));
+              if (settingsSnap.exists()) {
+                const sData = settingsSnap.data();
+                if (sData?.theme) {
+                  firestoreTheme = sData.theme as ThemeName;
+                }
+              }
+            }
+          } catch (fsErr) {
+            console.warn('[AuthContext] Notice reading Firestore theme on startup:', fsErr);
           }
-          // Load and apply user's saved preferences from Firestore/backend
+
+          const finalTheme = firestoreTheme || res.user.theme;
+          if (finalTheme) {
+            applyTheme(finalTheme);
+          }
+
+          // Load remaining preferences
           api.getUserSettings().then((settings) => {
-            if (settings?.theme) applyTheme(settings.theme);
+            if (settings?.theme && !finalTheme) applyTheme(settings.theme);
             if (settings?.compactMode !== undefined) applyCompactMode(settings.compactMode);
             if (settings?.defaultProjectId && !savedActive) {
               setSelectedProjectIdState(settings.defaultProjectId);
@@ -116,6 +144,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
     initAuth();
   }, []);
+
+  // Real-time listener for current user document in Firestore to immediately reflect theme changes
+  useEffect(() => {
+    if (!user?.id) return;
+
+    const userDocRef = doc(db, 'users', user.id);
+    const unsub = onSnapshot(
+      userDocRef,
+      (snapshot) => {
+        if (snapshot.exists()) {
+          const data = snapshot.data();
+          if (data?.theme) {
+            applyTheme(data.theme as ThemeName);
+            setUser((prev) => (prev ? { ...prev, theme: data.theme } : prev));
+          }
+        }
+      },
+      (err) => {
+        console.warn('[AuthContext] Live user theme listener notice:', err);
+      }
+    );
+
+    return () => unsub();
+  }, [user?.id]);
 
   // Fetch notifications whenever user is signed in
   const refreshNotifications = async () => {
@@ -177,12 +229,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const login = async (identifier: string, pass: string) => {
     const res = await api.login(identifier, pass);
     setUser(res.user);
-    if (res.user?.theme) {
-      applyTheme(res.user.theme);
+
+    // Read saved theme from Firestore for the authenticated user
+    let firestoreTheme: ThemeName | null = null;
+    try {
+      const userSnap = await getDoc(doc(db, 'users', res.user.id));
+      if (userSnap.exists() && userSnap.data()?.theme) {
+        firestoreTheme = userSnap.data()!.theme as ThemeName;
+      } else {
+        const settingsSnap = await getDoc(doc(db, 'userSettings', res.user.id));
+        if (settingsSnap.exists() && settingsSnap.data()?.theme) {
+          firestoreTheme = settingsSnap.data()!.theme as ThemeName;
+        }
+      }
+    } catch (fsErr) {
+      console.warn('[AuthContext] Notice reading Firestore theme on login:', fsErr);
     }
+
+    const targetTheme = firestoreTheme || res.user?.theme;
+    if (targetTheme) {
+      applyTheme(targetTheme);
+    }
+
     try {
       const settings = await api.getUserSettings();
-      if (settings?.theme) applyTheme(settings.theme);
+      if (settings?.theme && !targetTheme) applyTheme(settings.theme);
       if (settings?.compactMode !== undefined) applyCompactMode(settings.compactMode);
       if (settings && settings.defaultProjectId) {
         setSelectedProjectIdState(settings.defaultProjectId);

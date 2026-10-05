@@ -255,6 +255,10 @@ export interface TaskAssignment {
   instructions: string;
   status: TaskStatus;
   active: boolean;
+  adminComment?: string;
+  adminFeedback?: string;
+  adminApprovalId?: string;
+  returnedAt?: string;
   attachments?: Attachment[];
   createdAt: string;
   updatedAt: string;
@@ -280,6 +284,8 @@ export interface TestExecution {
   checklistResponses: ChecklistResponseValue[];
   measurementsSummary?: string;
   generalRemarks: string;
+  adminFeedback?: string;
+  adminComment?: string;
   proposedResult: 'Pass' | 'Fail' | 'Reschedule';
   photos: Attachment[]; // Minimum 3 site photos required
   documents: Attachment[];
@@ -310,6 +316,8 @@ export interface NotificationItem {
   type: 'assignment' | 'submission' | 'approval' | 'retest' | 'overdue' | 'system';
   link?: string;
   assignmentId?: string;
+  comment?: string;
+  adminComment?: string;
   read: boolean;
   createdAt: string;
 }
