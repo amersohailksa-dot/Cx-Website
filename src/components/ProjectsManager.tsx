@@ -15,16 +15,26 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
 import { Project } from '../types';
 
 export const ProjectsManager: React.FC = () => {
   const { user: currentUser, broadcastRefresh } = useAuth();
+  const { projects: liveProjects, equipment: liveEquipment } = useRealtime();
   const isAdmin = currentUser?.role === 'admin';
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [buildings, setBuildings] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+
+  // Live real-time sync when snapshot triggers
+  useEffect(() => {
+    if (liveProjects) {
+      setProjects(liveProjects);
+      setLoading(false);
+    }
+  }, [liveProjects]);
 
   // Add Project Modal
   const [showAddModal, setShowAddModal] = useState(false);
@@ -212,6 +222,31 @@ export const ProjectsManager: React.FC = () => {
         <div className="space-y-5">
           {projects.map((proj) => {
             const projectBuildings = buildings.filter((b) => b.projectId === proj.id || !b.projectId);
+            const rawProjEquipment = (liveEquipment || []).filter((e) => e.projectId === proj.id || (!e.projectId && projects.length === 1));
+            const seenTags = new Set<string>();
+            const projEquipment: typeof rawProjEquipment = [];
+            for (const eq of rawProjEquipment) {
+              const k = (eq.tag || '').trim().toUpperCase() || eq.id;
+              if (k && !seenTags.has(k)) {
+                seenTags.add(k);
+                projEquipment.push(eq);
+              }
+            }
+            const mechEquipment = projEquipment.filter((e) => e.discipline === 'Mechanical');
+            const elecEquipment = projEquipment.filter((e) => e.discipline === 'Electrical');
+            const ictEquipment = projEquipment.filter(
+              (e) => e.discipline === 'ICT' || (e.discipline as any) === 'ICT & Life Safety' || (e.discipline as any) === 'ELV'
+            );
+
+            const mechCount = mechEquipment.length;
+            const elecCount = elecEquipment.length;
+            const ictCount = ictEquipment.length;
+            const totalUnits = projEquipment.length;
+
+            const mechSystems = Array.from(new Set(mechEquipment.map((e) => e.system || e.name).filter(Boolean))).slice(0, 4);
+            const elecSystems = Array.from(new Set(elecEquipment.map((e) => e.system || e.name).filter(Boolean))).slice(0, 4);
+            const ictSystems = Array.from(new Set(ictEquipment.map((e) => e.system || e.name).filter(Boolean))).slice(0, 4);
+
             return (
               <div
                 key={proj.id}
@@ -309,51 +344,65 @@ export const ProjectsManager: React.FC = () => {
 
                 {/* Disciplines & Systems Breakdown */}
                 <div>
-                  <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono mb-3">
-                    Commissioning Disciplines &amp; Equipment Allocation
-                  </h4>
+                  <div className="flex items-center justify-between mb-3">
+                    <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono">
+                      Commissioning Disciplines &amp; Equipment Allocation
+                    </h4>
+                    <span className="text-xs font-mono font-bold text-cyan-400 bg-cyan-950/80 px-2.5 py-0.5 rounded border border-cyan-800/40">
+                      Total: {totalUnits} Units in Scope
+                    </span>
+                  </div>
 
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                     {/* Mechanical */}
                     <div className="rounded-xl border border-blue-900/40 bg-blue-950/10 p-4 space-y-2">
                       <div className="flex items-center justify-between border-b border-blue-900/40 pb-2">
                         <span className="font-bold text-xs text-blue-300">Mechanical Systems</span>
-                        <span className="text-[10px] font-mono text-blue-400">480+ units</span>
+                        <span className="text-[10px] font-mono text-blue-400 font-bold">{mechCount} units</span>
                       </div>
-                      <ul className="text-xs text-slate-300 space-y-1">
-                        <li>• HVAC &amp; Central Cooling (Chillers, AHUs, FCUs, VAVs)</li>
-                        <li>• Smoke Control &amp; Stair Pressurization</li>
-                        <li>• Fire Protection &amp; Sprinkler Pumps</li>
-                        <li>• Domestic Plumbing &amp; Water Heaters</li>
-                      </ul>
+                      {mechCount === 0 ? (
+                        <p className="text-[11px] text-slate-500 italic py-1">No mechanical units registered yet.</p>
+                      ) : (
+                        <ul className="text-xs text-slate-300 space-y-1">
+                          {mechSystems.map((s, idx) => (
+                            <li key={idx} className="truncate">• {s}</li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
 
                     {/* Electrical */}
                     <div className="rounded-xl border border-amber-900/40 bg-amber-950/10 p-4 space-y-2">
                       <div className="flex items-center justify-between border-b border-amber-900/40 pb-2">
                         <span className="font-bold text-xs text-amber-300">Electrical Systems</span>
-                        <span className="text-[10px] font-mono text-amber-400">220+ units</span>
+                        <span className="text-[10px] font-mono text-amber-400 font-bold">{elecCount} units</span>
                       </div>
-                      <ul className="text-xs text-slate-300 space-y-1">
-                        <li>• Power Distribution (MDBs, SMDBs, Final DBs)</li>
-                        <li>• Emergency Generators, ATS &amp; UPS Systems</li>
-                        <li>• Earthing &amp; Lightning Protection (LPS)</li>
-                        <li>• Sub-Metering &amp; Power Monitoring Loggers</li>
-                      </ul>
+                      {elecCount === 0 ? (
+                        <p className="text-[11px] text-slate-500 italic py-1">No electrical units registered yet.</p>
+                      ) : (
+                        <ul className="text-xs text-slate-300 space-y-1">
+                          {elecSystems.map((s, idx) => (
+                            <li key={idx} className="truncate">• {s}</li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
 
                     {/* ICT */}
                     <div className="rounded-xl border border-emerald-900/40 bg-emerald-950/10 p-4 space-y-2">
                       <div className="flex items-center justify-between border-b border-emerald-900/40 pb-2">
-                        <span className="font-bold text-xs text-emerald-300">ICT &amp; Life Safety</span>
-                        <span className="text-[10px] font-mono text-emerald-400">140+ units</span>
+                        <span className="font-bold text-xs text-emerald-300">ICT Systems</span>
+                        <span className="text-[10px] font-mono text-emerald-400 font-bold">{ictCount} units</span>
                       </div>
-                      <ul className="text-xs text-slate-300 space-y-1">
-                        <li>• Life Safety &amp; Fire Alarm Main Interface</li>
-                        <li>• Building Management System (BMS DDCs)</li>
-                        <li>• CCTV, Access Control &amp; Public Address (PA/VA)</li>
-                        <li>• Integrated Systems Testing (IST / Cause &amp; Effect)</li>
-                      </ul>
+                      {ictCount === 0 ? (
+                        <p className="text-[11px] text-slate-500 italic py-1">No ICT units registered yet.</p>
+                      ) : (
+                        <ul className="text-xs text-slate-300 space-y-1">
+                          {ictSystems.map((s, idx) => (
+                            <li key={idx} className="truncate">• {s}</li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
                   </div>
                 </div>

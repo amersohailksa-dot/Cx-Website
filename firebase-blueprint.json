@@ -1,0 +1,397 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "User profile for MEP Commissioning engineers, technicians, and administrators",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 256 },
+        "username": { "type": "string", "maxLength": 64 },
+        "fullName": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["admin", "team_member"] },
+        "discipline": { "type": "string", "enum": ["Mechanical", "Electrical", "Plumbing", "FireFighting", "ELV", "BMS", "ICT", "All"] },
+        "active": { "type": "boolean" },
+        "phone": { "type": "string", "maxLength": 64 },
+        "projectIds": { "type": "array" },
+        "primaryProjectId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "email", "username", "fullName", "role"]
+    },
+    "UserCredential": {
+      "title": "UserCredential",
+      "description": "Stored secure credentials for platform authentication",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "passwordHash": { "type": "string", "maxLength": 256 }
+      },
+      "required": ["id", "passwordHash"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "MEP Commissioning Project entity",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 256 },
+        "code": { "type": "string", "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "client": { "type": "string", "maxLength": 256 },
+        "location": { "type": "string", "maxLength": 256 },
+        "status": { "type": "string", "enum": ["Active", "On Hold", "Completed"] },
+        "archived": { "type": "boolean" },
+        "startDate": { "type": "string", "maxLength": 64 },
+        "targetCompletionDate": { "type": "string", "maxLength": 64 },
+        "leadCommissioningAgent": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "name", "code", "status"]
+    },
+    "BuildingArea": {
+      "title": "BuildingArea",
+      "description": "Building or facility structure associated with a project",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 256 },
+        "code": { "type": "string", "maxLength": 64 },
+        "floorCount": { "type": "number" }
+      },
+      "required": ["id", "projectId", "name", "code"]
+    },
+    "EquipmentItem": {
+      "title": "EquipmentItem",
+      "description": "Physical MEP equipment unit scheduled for testing",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "projectName": { "type": "string", "maxLength": 256 },
+        "buildingId": { "type": "string", "maxLength": 128 },
+        "buildingName": { "type": "string", "maxLength": 256 },
+        "floor": { "type": "string", "maxLength": 64 },
+        "typeName": { "type": "string", "maxLength": 256 },
+        "equipmentTypeId": { "type": "string", "maxLength": 128 },
+        "discipline": { "type": "string", "maxLength": 64 },
+        "system": { "type": "string", "maxLength": 128 },
+        "tag": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 256 },
+        "serialNumber": { "type": "string", "maxLength": 128 },
+        "location": { "type": "string", "maxLength": 256 },
+        "status": { "type": "string", "maxLength": 64 },
+        "atpPhases": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "projectId", "tag", "name", "discipline"]
+    },
+    "CASActivity": {
+      "title": "CASActivity",
+      "description": "Commissioning Activity Schedule entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "activityNumber": { "type": "string", "maxLength": 64 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "buildingName": { "type": "string", "maxLength": 256 },
+        "equipmentId": { "type": "string", "maxLength": 128 },
+        "equipmentTag": { "type": "string", "maxLength": 128 },
+        "equipmentName": { "type": "string", "maxLength": 256 },
+        "discipline": { "type": "string", "maxLength": 64 },
+        "system": { "type": "string", "maxLength": 128 },
+        "atpCode": { "type": "string", "maxLength": 32 },
+        "atpSubType": { "type": "string", "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "durationDays": { "type": "number" },
+        "predecessorId": { "type": "string", "maxLength": 128 },
+        "assignedToUserId": { "type": "string", "maxLength": 128 },
+        "assignedToName": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 64 },
+        "scheduledStartDate": { "type": "string", "maxLength": 64 },
+        "scheduledEndDate": { "type": "string", "maxLength": 64 },
+        "actualStartDate": { "type": "string", "maxLength": 64 },
+        "actualEndDate": { "type": "string", "maxLength": 64 },
+        "progressPercent": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "activityNumber", "projectId", "equipmentTag", "discipline", "atpCode", "status"]
+    },
+    "TaskAssignment": {
+      "title": "TaskAssignment",
+      "description": "Commissioning task assigned to a technician",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "projectName": { "type": "string", "maxLength": 256 },
+        "buildingId": { "type": "string", "maxLength": 128 },
+        "buildingName": { "type": "string", "maxLength": 256 },
+        "casActivityId": { "type": "string", "maxLength": 128 },
+        "equipmentId": { "type": "string", "maxLength": 128 },
+        "equipmentTag": { "type": "string", "maxLength": 128 },
+        "equipmentName": { "type": "string", "maxLength": 256 },
+        "discipline": { "type": "string", "maxLength": 64 },
+        "atpCode": { "type": "string", "maxLength": 32 },
+        "atpSubType": { "type": "string", "maxLength": 64 },
+        "checklistId": { "type": "string", "maxLength": 128 },
+        "checklistTitle": { "type": "string", "maxLength": 256 },
+        "taskTitle": { "type": "string", "maxLength": 256 },
+        "instructions": { "type": "string", "maxLength": 2000 },
+        "priority": { "type": "string", "enum": ["Low", "Normal", "High", "Critical"] },
+        "scheduledDate": { "type": "string", "maxLength": 64 },
+        "dueDate": { "type": "string", "maxLength": 64 },
+        "assignedToUserId": { "type": "string", "maxLength": 128 },
+        "assignedToName": { "type": "string", "maxLength": 128 },
+        "assignedByUserId": { "type": "string", "maxLength": 128 },
+        "assignedByName": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["Assigned", "Accepted", "In_Progress", "Submitted", "Approved", "Conditionally_Approved", "Rejected", "Overdue"] },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "startedAt": { "type": "string", "maxLength": 64 },
+        "submittedAt": { "type": "string", "maxLength": 64 },
+        "completedAt": { "type": "string", "maxLength": 64 },
+        "rejectionReason": { "type": "string", "maxLength": 2000 },
+        "remarks": { "type": "string", "maxLength": 2000 }
+      },
+      "required": ["id", "projectId", "equipmentTag", "discipline", "atpCode", "assignedToUserId", "status"]
+    },
+    "Checklist": {
+      "title": "Checklist",
+      "description": "Inspection procedure checklist template",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "atpCode": { "type": "string", "maxLength": 32 },
+        "discipline": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 256 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "sections": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "atpCode", "discipline", "title"]
+    },
+    "TestExecution": {
+      "title": "TestExecution",
+      "description": "Technician execution record and results for an assigned task",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "assignmentId": { "type": "string", "maxLength": 128 },
+        "equipmentId": { "type": "string", "maxLength": 128 },
+        "equipmentTag": { "type": "string", "maxLength": 128 },
+        "technicianUserId": { "type": "string", "maxLength": 128 },
+        "technicianName": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 64 },
+        "responses": { "type": "array" },
+        "readings": { "type": "array" },
+        "photos": { "type": "array" },
+        "notes": { "type": "string", "maxLength": 4000 },
+        "completedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "assignmentId", "technicianUserId", "status"]
+    },
+    "AdminApproval": {
+      "title": "AdminApproval",
+      "description": "Commissioning authority signoff or rejection record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "assignmentId": { "type": "string", "maxLength": 128 },
+        "executionId": { "type": "string", "maxLength": 128 },
+        "decision": { "type": "string", "enum": ["Approved", "Conditionally_Approved", "Rejected", "Re-test_Required"] },
+        "comments": { "type": "string", "maxLength": 2000 },
+        "decidedByUserId": { "type": "string", "maxLength": 128 },
+        "decidedByName": { "type": "string", "maxLength": 128 },
+        "decidedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "assignmentId", "decision", "decidedByUserId"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "In-app notifications for task updates and approvals",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 256 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "link": { "type": "string", "maxLength": 256 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "userId", "type", "title", "message"]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Immutable security and operational audit trace",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 64 },
+        "userFullName": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "maxLength": 32 },
+        "action": { "type": "string", "maxLength": 64 },
+        "targetType": { "type": "string", "maxLength": 64 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 2000 }
+      },
+      "required": ["id", "timestamp", "userId", "action"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "User specific preferences and customization",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "theme": { "type": "string", "enum": ["system", "light", "dark"] },
+        "density": { "type": "string", "enum": ["comfortable", "compact"] },
+        "defaultProjectId": { "type": "string", "maxLength": 128 },
+        "preferredDiscipline": { "type": "string", "maxLength": 64 },
+        "emailNotifications": { "type": "boolean" },
+        "taskAssignedAlert": { "type": "boolean" },
+        "approvalStatusAlert": { "type": "boolean" },
+        "dailyDigest": { "type": "boolean" },
+        "language": { "type": "string", "maxLength": 16 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "dateFormat": { "type": "string", "maxLength": 32 },
+        "defaultInspectionTitle": { "type": "string", "maxLength": 256 },
+        "showQuickActions": { "type": "boolean" },
+        "autoSaveDrafts": { "type": "boolean" },
+        "highContrast": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId"]
+    },
+    "SystemSettings": {
+      "title": "SystemSettings",
+      "description": "Global enterprise configuration settings",
+      "type": "object",
+      "properties": {
+        "portalTitle": { "type": "string", "maxLength": 256 },
+        "organizationName": { "type": "string", "maxLength": 256 },
+        "primaryContactEmail": { "type": "string", "format": "email", "maxLength": 256 },
+        "requirePhotosForSubmission": { "type": "boolean" },
+        "minPhotosRequired": { "type": "number" },
+        "autoAssignEnabled": { "type": "boolean" },
+        "strictApprovalWorkflow": { "type": "boolean" },
+        "maintenanceMode": { "type": "boolean" },
+        "allowTechnicianNotesEdit": { "type": "boolean" },
+        "sessionTimeoutMinutes": { "type": "number" },
+        "retentionDaysAuditLog": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["portalTitle"]
+    },
+    "MetaConfig": {
+      "title": "MetaConfig",
+      "description": "System state metadata and cloud initialization flags",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "initialized": { "type": "boolean" },
+        "version": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "initialized"]
+    },
+    "TestConnection": {
+      "title": "TestConnection",
+      "description": "Test connectivity entity",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 64 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id"]
+    },
+    "SessionRecord": {
+      "title": "SessionRecord",
+      "description": "Active session token store",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "userId"]
+    }
+  },
+  "firestore": {
+    "/sessions/{sessionId}": {
+      "schema": "SessionRecord",
+      "description": "Active user authentication sessions"
+    },
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User profiles and team member roster"
+    },
+    "/credentials/{userId}": {
+      "schema": "UserCredential",
+      "description": "Internal password authentication hash store"
+    },
+    "/projects/{projectId}": {
+      "schema": "Project",
+      "description": "Commissioning projects"
+    },
+    "/buildings/{buildingId}": {
+      "schema": "BuildingArea",
+      "description": "Buildings and facility areas within projects"
+    },
+    "/equipment/{equipmentId}": {
+      "schema": "EquipmentItem",
+      "description": "MEP equipment register"
+    },
+    "/casActivities/{activityId}": {
+      "schema": "CASActivity",
+      "description": "Commissioning activities schedule"
+    },
+    "/assignments/{assignmentId}": {
+      "schema": "TaskAssignment",
+      "description": "Tasks assigned to technicians"
+    },
+    "/checklists/{checklistId}": {
+      "schema": "Checklist",
+      "description": "Commissioning checklist definitions"
+    },
+    "/executions/{executionId}": {
+      "schema": "TestExecution",
+      "description": "Field execution logs and submitted measurements"
+    },
+    "/approvals/{approvalId}": {
+      "schema": "AdminApproval",
+      "description": "QA signoff approvals and decisions"
+    },
+    "/notifications/{notificationId}": {
+      "schema": "NotificationItem",
+      "description": "User notifications"
+    },
+    "/auditLog/{logId}": {
+      "schema": "AuditLogEntry",
+      "description": "Historical audit log"
+    },
+    "/userSettings/{userId}": {
+      "schema": "UserSettings",
+      "description": "Per-user customized UI and functional settings"
+    },
+    "/systemSettings/{settingsId}": {
+      "schema": "SystemSettings",
+      "description": "Global commissioning portal settings"
+    },
+    "/meta/{metaId}": {
+      "schema": "MetaConfig",
+      "description": "Cloud persistence initialization tracking"
+    },
+    "/test/{testId}": {
+      "schema": "TestConnection",
+      "description": "Firestore connectivity verification probe"
+    }
+  }
+}

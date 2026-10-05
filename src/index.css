@@ -1,1 +1,859 @@
 @import "tailwindcss";
+
+/* ========================================================= */
+/* MEP COMMISSIONING THEME SYSTEM (12 LIVE EXECUTED THEMES)  */
+/* ========================================================= */
+
+:root, [data-theme="slate"] {
+  --app-bg: #020617;
+  --app-surface: #0f172a;
+  --app-border: #1e293b;
+  --app-accent: #06b6d4;
+  --app-accent-hover: #0891b2;
+  --app-accent-text: #22d3ee;
+}
+
+[data-theme="midnight"] {
+  --app-bg: #030712;
+  --app-surface: #0c1022;
+  --app-border: #1e1b4b;
+  --app-accent: #6366f1;
+  --app-accent-hover: #4f46e5;
+  --app-accent-text: #818cf8;
+}
+
+[data-theme="emerald"] {
+  --app-bg: #021a12;
+  --app-surface: #06281e;
+  --app-border: #064e3b;
+  --app-accent: #10b981;
+  --app-accent-hover: #059669;
+  --app-accent-text: #34d399;
+}
+
+[data-theme="amber"] {
+  --app-bg: #140d04;
+  --app-surface: #221606;
+  --app-border: #451a03;
+  --app-accent: #f59e0b;
+  --app-accent-hover: #d97706;
+  --app-accent-text: #fbbf24;
+}
+
+[data-theme="cobalt"] {
+  --app-bg: #030c1e;
+  --app-surface: #071738;
+  --app-border: #1e3a8a;
+  --app-accent: #3b82f6;
+  --app-accent-hover: #2563eb;
+  --app-accent-text: #60a5fa;
+}
+
+[data-theme="crimson"] {
+  --app-bg: #170407;
+  --app-surface: #28080f;
+  --app-border: #4c0519;
+  --app-accent: #ef4444;
+  --app-accent-hover: #dc2626;
+  --app-accent-text: #f87171;
+}
+
+[data-theme="titanium"] {
+  --app-bg: #0f1115;
+  --app-surface: #1a1d24;
+  --app-border: #333842;
+  --app-accent: #94a3b8;
+  --app-accent-hover: #64748b;
+  --app-accent-text: #f1f5f9;
+}
+
+[data-theme="violet"] {
+  --app-bg: #0c061a;
+  --app-surface: #160d2e;
+  --app-border: #3b0764;
+  --app-accent: #a855f7;
+  --app-accent-hover: #9333ea;
+  --app-accent-text: #c084fc;
+}
+
+[data-theme="copper"] {
+  --app-bg: #170b04;
+  --app-surface: #261309;
+  --app-border: #431407;
+  --app-accent: #f97316;
+  --app-accent-hover: #ea580c;
+  --app-accent-text: #fb923c;
+}
+
+[data-theme="matrix"] {
+  --app-bg: #000000;
+  --app-surface: #080d04;
+  --app-border: #1a2e05;
+  --app-accent: #84cc16;
+  --app-accent-hover: #65a30d;
+  --app-accent-text: #a3e635;
+}
+
+[data-theme="nordic"] {
+  --app-bg: #03141e;
+  --app-surface: #072130;
+  --app-border: #0c4a6e;
+  --app-accent: #0ea5e9;
+  --app-accent-hover: #0284c7;
+  --app-accent-text: #38bdf8;
+}
+
+[data-theme="solar"] {
+  --app-bg: #f1f5f9;
+  --app-surface: #ffffff;
+  --app-border: #cbd5e1;
+  --app-accent: #0284c7;
+  --app-accent-hover: #0369a1;
+  --app-accent-text: #0284c7;
+}
+
+[data-theme="cyber"] {
+  --app-bg: #05020c;
+  --app-surface: #110620;
+  --app-border: #500724;
+  --app-accent: #ec4899;
+  --app-accent-hover: #db2777;
+  --app-accent-text: #f472b6;
+}
+
+[data-theme="desert"] {
+  --app-bg: #120e09;
+  --app-surface: #211a11;
+  --app-border: #452b0d;
+  --app-accent: #d97706;
+  --app-accent-hover: #b45309;
+  --app-accent-text: #f59e0b;
+}
+
+[data-theme="ocean"] {
+  --app-bg: #02131b;
+  --app-surface: #052230;
+  --app-border: #134e4a;
+  --app-accent: #14b8a6;
+  --app-accent-hover: #0d9488;
+  --app-accent-text: #2dd4bf;
+}
+
+[data-theme="steel"] {
+  --app-bg: #0c0e12;
+  --app-surface: #171a20;
+  --app-border: #3f3f46;
+  --app-accent: #eab308;
+  --app-accent-hover: #ca8a04;
+  --app-accent-text: #facc15;
+}
+
+/* ========================================================= */
+/* 2. MIDNIGHT INDIGO                                        */
+/* ========================================================= */
+[data-theme="midnight"] body,
+[data-theme="midnight"] .bg-slate-950,
+[data-theme="midnight"] .min-h-screen {
+  background-color: #030712 !important;
+}
+[data-theme="midnight"] .bg-slate-900,
+[data-theme="midnight"] .bg-slate-900\/80,
+[data-theme="midnight"] .bg-slate-900\/95,
+[data-theme="midnight"] .bg-slate-900\/60,
+[data-theme="midnight"] .bg-slate-900\/50 {
+  background-color: #0c1022 !important;
+}
+[data-theme="midnight"] .border-slate-800,
+[data-theme="midnight"] .border-slate-800\/80,
+[data-theme="midnight"] .border-slate-800\/60 {
+  border-color: #1e1b4b !important;
+}
+[data-theme="midnight"] .border-slate-700 {
+  border-color: #2e2863 !important;
+}
+[data-theme="midnight"] .text-cyan-400,
+[data-theme="midnight"] .text-cyan-300 {
+  color: #818cf8 !important;
+}
+[data-theme="midnight"] .border-cyan-500,
+[data-theme="midnight"] .border-cyan-500\/30,
+[data-theme="midnight"] .border-cyan-500\/40 {
+  border-color: rgba(99, 102, 241, 0.4) !important;
+}
+[data-theme="midnight"] .bg-cyan-600,
+[data-theme="midnight"] .bg-cyan-500 {
+  background-color: #6366f1 !important;
+}
+[data-theme="midnight"] .bg-cyan-950,
+[data-theme="midnight"] .bg-cyan-950\/80,
+[data-theme="midnight"] .bg-cyan-950\/60,
+[data-theme="midnight"] .bg-cyan-950\/50,
+[data-theme="midnight"] .bg-cyan-500\/20,
+[data-theme="midnight"] .bg-cyan-500\/10 {
+  background-color: rgba(99, 102, 241, 0.16) !important;
+}
+
+/* ========================================================= */
+/* 3. INDUSTRIAL EMERALD                                     */
+/* ========================================================= */
+[data-theme="emerald"] body,
+[data-theme="emerald"] .bg-slate-950,
+[data-theme="emerald"] .min-h-screen {
+  background-color: #021a12 !important;
+}
+[data-theme="emerald"] .bg-slate-900,
+[data-theme="emerald"] .bg-slate-900\/80,
+[data-theme="emerald"] .bg-slate-900\/95,
+[data-theme="emerald"] .bg-slate-900\/60,
+[data-theme="emerald"] .bg-slate-900\/50 {
+  background-color: #06281e !important;
+}
+[data-theme="emerald"] .border-slate-800,
+[data-theme="emerald"] .border-slate-800\/80,
+[data-theme="emerald"] .border-slate-800\/60 {
+  border-color: #064e3b !important;
+}
+[data-theme="emerald"] .border-slate-700 {
+  border-color: #065f46 !important;
+}
+[data-theme="emerald"] .text-cyan-400,
+[data-theme="emerald"] .text-cyan-300 {
+  color: #34d399 !important;
+}
+[data-theme="emerald"] .border-cyan-500,
+[data-theme="emerald"] .border-cyan-500\/30,
+[data-theme="emerald"] .border-cyan-500\/40 {
+  border-color: rgba(16, 185, 129, 0.4) !important;
+}
+[data-theme="emerald"] .bg-cyan-600,
+[data-theme="emerald"] .bg-cyan-500 {
+  background-color: #10b981 !important;
+}
+[data-theme="emerald"] .bg-cyan-950,
+[data-theme="emerald"] .bg-cyan-950\/80,
+[data-theme="emerald"] .bg-cyan-950\/60,
+[data-theme="emerald"] .bg-cyan-950\/50,
+[data-theme="emerald"] .bg-cyan-500\/20,
+[data-theme="emerald"] .bg-cyan-500\/10 {
+  background-color: rgba(16, 185, 129, 0.16) !important;
+}
+
+/* ========================================================= */
+/* 4. SAFETY AMBER                                           */
+/* ========================================================= */
+[data-theme="amber"] body,
+[data-theme="amber"] .bg-slate-950,
+[data-theme="amber"] .min-h-screen {
+  background-color: #140d04 !important;
+}
+[data-theme="amber"] .bg-slate-900,
+[data-theme="amber"] .bg-slate-900\/80,
+[data-theme="amber"] .bg-slate-900\/95,
+[data-theme="amber"] .bg-slate-900\/60,
+[data-theme="amber"] .bg-slate-900\/50 {
+  background-color: #221606 !important;
+}
+[data-theme="amber"] .border-slate-800,
+[data-theme="amber"] .border-slate-800\/80,
+[data-theme="amber"] .border-slate-800\/60 {
+  border-color: #451a03 !important;
+}
+[data-theme="amber"] .border-slate-700 {
+  border-color: #5c2405 !important;
+}
+[data-theme="amber"] .text-cyan-400,
+[data-theme="amber"] .text-cyan-300 {
+  color: #fbbf24 !important;
+}
+[data-theme="amber"] .border-cyan-500,
+[data-theme="amber"] .border-cyan-500\/30,
+[data-theme="amber"] .border-cyan-500\/40 {
+  border-color: rgba(245, 158, 11, 0.4) !important;
+}
+[data-theme="amber"] .bg-cyan-600,
+[data-theme="amber"] .bg-cyan-500 {
+  background-color: #f59e0b !important;
+}
+[data-theme="amber"] .bg-cyan-950,
+[data-theme="amber"] .bg-cyan-950\/80,
+[data-theme="amber"] .bg-cyan-950\/60,
+[data-theme="amber"] .bg-cyan-950\/50,
+[data-theme="amber"] .bg-cyan-500\/20,
+[data-theme="amber"] .bg-cyan-500\/10 {
+  background-color: rgba(245, 158, 11, 0.16) !important;
+}
+
+/* ========================================================= */
+/* 5. COBALT SUBSTATION                                      */
+/* ========================================================= */
+[data-theme="cobalt"] body,
+[data-theme="cobalt"] .bg-slate-950,
+[data-theme="cobalt"] .min-h-screen {
+  background-color: #030c1e !important;
+}
+[data-theme="cobalt"] .bg-slate-900,
+[data-theme="cobalt"] .bg-slate-900\/80,
+[data-theme="cobalt"] .bg-slate-900\/95,
+[data-theme="cobalt"] .bg-slate-900\/60,
+[data-theme="cobalt"] .bg-slate-900\/50 {
+  background-color: #071738 !important;
+}
+[data-theme="cobalt"] .border-slate-800,
+[data-theme="cobalt"] .border-slate-800\/80,
+[data-theme="cobalt"] .border-slate-800\/60 {
+  border-color: #1e3a8a !important;
+}
+[data-theme="cobalt"] .border-slate-700 {
+  border-color: #1d4ed8 !important;
+}
+[data-theme="cobalt"] .text-cyan-400,
+[data-theme="cobalt"] .text-cyan-300 {
+  color: #60a5fa !important;
+}
+[data-theme="cobalt"] .border-cyan-500,
+[data-theme="cobalt"] .border-cyan-500\/30,
+[data-theme="cobalt"] .border-cyan-500\/40 {
+  border-color: rgba(59, 130, 246, 0.4) !important;
+}
+[data-theme="cobalt"] .bg-cyan-600,
+[data-theme="cobalt"] .bg-cyan-500 {
+  background-color: #3b82f6 !important;
+}
+[data-theme="cobalt"] .bg-cyan-950,
+[data-theme="cobalt"] .bg-cyan-950\/80,
+[data-theme="cobalt"] .bg-cyan-950\/60,
+[data-theme="cobalt"] .bg-cyan-950\/50,
+[data-theme="cobalt"] .bg-cyan-500\/20,
+[data-theme="cobalt"] .bg-cyan-500\/10 {
+  background-color: rgba(59, 130, 246, 0.16) !important;
+}
+
+/* ========================================================= */
+/* 6. LIFE SAFETY CRIMSON                                    */
+/* ========================================================= */
+[data-theme="crimson"] body,
+[data-theme="crimson"] .bg-slate-950,
+[data-theme="crimson"] .min-h-screen {
+  background-color: #170407 !important;
+}
+[data-theme="crimson"] .bg-slate-900,
+[data-theme="crimson"] .bg-slate-900\/80,
+[data-theme="crimson"] .bg-slate-900\/95,
+[data-theme="crimson"] .bg-slate-900\/60,
+[data-theme="crimson"] .bg-slate-900\/50 {
+  background-color: #28080f !important;
+}
+[data-theme="crimson"] .border-slate-800,
+[data-theme="crimson"] .border-slate-800\/80,
+[data-theme="crimson"] .border-slate-800\/60 {
+  border-color: #4c0519 !important;
+}
+[data-theme="crimson"] .border-slate-700 {
+  border-color: #881337 !important;
+}
+[data-theme="crimson"] .text-cyan-400,
+[data-theme="crimson"] .text-cyan-300 {
+  color: #f87171 !important;
+}
+[data-theme="crimson"] .border-cyan-500,
+[data-theme="crimson"] .border-cyan-500\/30,
+[data-theme="crimson"] .border-cyan-500\/40 {
+  border-color: rgba(239, 68, 68, 0.4) !important;
+}
+[data-theme="crimson"] .bg-cyan-600,
+[data-theme="crimson"] .bg-cyan-500 {
+  background-color: #ef4444 !important;
+}
+[data-theme="crimson"] .bg-cyan-950,
+[data-theme="crimson"] .bg-cyan-950\/80,
+[data-theme="crimson"] .bg-cyan-950\/60,
+[data-theme="crimson"] .bg-cyan-950\/50,
+[data-theme="crimson"] .bg-cyan-500\/20,
+[data-theme="crimson"] .bg-cyan-500\/10 {
+  background-color: rgba(239, 68, 68, 0.16) !important;
+}
+
+/* ========================================================= */
+/* 7. MONOCHROME TITANIUM                                    */
+/* ========================================================= */
+[data-theme="titanium"] body,
+[data-theme="titanium"] .bg-slate-950,
+[data-theme="titanium"] .min-h-screen {
+  background-color: #0f1115 !important;
+}
+[data-theme="titanium"] .bg-slate-900,
+[data-theme="titanium"] .bg-slate-900\/80,
+[data-theme="titanium"] .bg-slate-900\/95,
+[data-theme="titanium"] .bg-slate-900\/60,
+[data-theme="titanium"] .bg-slate-900\/50 {
+  background-color: #1a1d24 !important;
+}
+[data-theme="titanium"] .border-slate-800,
+[data-theme="titanium"] .border-slate-800\/80,
+[data-theme="titanium"] .border-slate-800\/60 {
+  border-color: #333842 !important;
+}
+[data-theme="titanium"] .border-slate-700 {
+  border-color: #474f5d !important;
+}
+[data-theme="titanium"] .text-cyan-400,
+[data-theme="titanium"] .text-cyan-300 {
+  color: #f1f5f9 !important;
+}
+[data-theme="titanium"] .border-cyan-500,
+[data-theme="titanium"] .border-cyan-500\/30,
+[data-theme="titanium"] .border-cyan-500\/40 {
+  border-color: rgba(148, 163, 184, 0.4) !important;
+}
+[data-theme="titanium"] .bg-cyan-600,
+[data-theme="titanium"] .bg-cyan-500 {
+  background-color: #94a3b8 !important;
+  color: #0f1115 !important;
+}
+[data-theme="titanium"] .bg-cyan-950,
+[data-theme="titanium"] .bg-cyan-950\/80,
+[data-theme="titanium"] .bg-cyan-950\/60,
+[data-theme="titanium"] .bg-cyan-950\/50,
+[data-theme="titanium"] .bg-cyan-500\/20,
+[data-theme="titanium"] .bg-cyan-500\/10 {
+  background-color: rgba(148, 163, 184, 0.14) !important;
+}
+
+/* ========================================================= */
+/* 8. TELEMETRY VIOLET                                       */
+/* ========================================================= */
+[data-theme="violet"] body,
+[data-theme="violet"] .bg-slate-950,
+[data-theme="violet"] .min-h-screen {
+  background-color: #0c061a !important;
+}
+[data-theme="violet"] .bg-slate-900,
+[data-theme="violet"] .bg-slate-900\/80,
+[data-theme="violet"] .bg-slate-900\/95,
+[data-theme="violet"] .bg-slate-900\/60,
+[data-theme="violet"] .bg-slate-900\/50 {
+  background-color: #160d2e !important;
+}
+[data-theme="violet"] .border-slate-800,
+[data-theme="violet"] .border-slate-800\/80,
+[data-theme="violet"] .border-slate-800\/60 {
+  border-color: #3b0764 !important;
+}
+[data-theme="violet"] .border-slate-700 {
+  border-color: #581c87 !important;
+}
+[data-theme="violet"] .text-cyan-400,
+[data-theme="violet"] .text-cyan-300 {
+  color: #c084fc !important;
+}
+[data-theme="violet"] .border-cyan-500,
+[data-theme="violet"] .border-cyan-500\/30,
+[data-theme="violet"] .border-cyan-500\/40 {
+  border-color: rgba(168, 85, 247, 0.4) !important;
+}
+[data-theme="violet"] .bg-cyan-600,
+[data-theme="violet"] .bg-cyan-500 {
+  background-color: #a855f7 !important;
+}
+[data-theme="violet"] .bg-cyan-950,
+[data-theme="violet"] .bg-cyan-950\/80,
+[data-theme="violet"] .bg-cyan-950\/60,
+[data-theme="violet"] .bg-cyan-950\/50,
+[data-theme="violet"] .bg-cyan-500\/20,
+[data-theme="violet"] .bg-cyan-500\/10 {
+  background-color: rgba(168, 85, 247, 0.16) !important;
+}
+
+/* ========================================================= */
+/* 9. HYDRONIC COPPER                                        */
+/* ========================================================= */
+[data-theme="copper"] body,
+[data-theme="copper"] .bg-slate-950,
+[data-theme="copper"] .min-h-screen {
+  background-color: #170b04 !important;
+}
+[data-theme="copper"] .bg-slate-900,
+[data-theme="copper"] .bg-slate-900\/80,
+[data-theme="copper"] .bg-slate-900\/95,
+[data-theme="copper"] .bg-slate-900\/60,
+[data-theme="copper"] .bg-slate-900\/50 {
+  background-color: #261309 !important;
+}
+[data-theme="copper"] .border-slate-800,
+[data-theme="copper"] .border-slate-800\/80,
+[data-theme="copper"] .border-slate-800\/60 {
+  border-color: #431407 !important;
+}
+[data-theme="copper"] .border-slate-700 {
+  border-color: #7c2d12 !important;
+}
+[data-theme="copper"] .text-cyan-400,
+[data-theme="copper"] .text-cyan-300 {
+  color: #fb923c !important;
+}
+[data-theme="copper"] .border-cyan-500,
+[data-theme="copper"] .border-cyan-500\/30,
+[data-theme="copper"] .border-cyan-500\/40 {
+  border-color: rgba(249, 115, 22, 0.4) !important;
+}
+[data-theme="copper"] .bg-cyan-600,
+[data-theme="copper"] .bg-cyan-500 {
+  background-color: #f97316 !important;
+}
+[data-theme="copper"] .bg-cyan-950,
+[data-theme="copper"] .bg-cyan-950\/80,
+[data-theme="copper"] .bg-cyan-950\/60,
+[data-theme="copper"] .bg-cyan-950\/50,
+[data-theme="copper"] .bg-cyan-500\/20,
+[data-theme="copper"] .bg-cyan-500\/10 {
+  background-color: rgba(249, 115, 22, 0.16) !important;
+}
+
+/* ========================================================= */
+/* 10. TERMINAL PHOSPHOR                                     */
+/* ========================================================= */
+[data-theme="matrix"] body,
+[data-theme="matrix"] .bg-slate-950,
+[data-theme="matrix"] .min-h-screen {
+  background-color: #000000 !important;
+}
+[data-theme="matrix"] .bg-slate-900,
+[data-theme="matrix"] .bg-slate-900\/80,
+[data-theme="matrix"] .bg-slate-900\/95,
+[data-theme="matrix"] .bg-slate-900\/60,
+[data-theme="matrix"] .bg-slate-900\/50 {
+  background-color: #080d04 !important;
+}
+[data-theme="matrix"] .border-slate-800,
+[data-theme="matrix"] .border-slate-800\/80,
+[data-theme="matrix"] .border-slate-800\/60 {
+  border-color: #1a2e05 !important;
+}
+[data-theme="matrix"] .border-slate-700 {
+  border-color: #365314 !important;
+}
+[data-theme="matrix"] .text-cyan-400,
+[data-theme="matrix"] .text-cyan-300 {
+  color: #a3e635 !important;
+}
+[data-theme="matrix"] .border-cyan-500,
+[data-theme="matrix"] .border-cyan-500\/30,
+[data-theme="matrix"] .border-cyan-500\/40 {
+  border-color: rgba(132, 204, 22, 0.4) !important;
+}
+[data-theme="matrix"] .bg-cyan-600,
+[data-theme="matrix"] .bg-cyan-500 {
+  background-color: #84cc16 !important;
+  color: #000000 !important;
+}
+[data-theme="matrix"] .bg-cyan-950,
+[data-theme="matrix"] .bg-cyan-950\/80,
+[data-theme="matrix"] .bg-cyan-950\/60,
+[data-theme="matrix"] .bg-cyan-950\/50,
+[data-theme="matrix"] .bg-cyan-500\/20,
+[data-theme="matrix"] .bg-cyan-500\/10 {
+  background-color: rgba(132, 204, 22, 0.16) !important;
+}
+
+/* ========================================================= */
+/* 11. NORDIC FROST                                          */
+/* ========================================================= */
+[data-theme="nordic"] body,
+[data-theme="nordic"] .bg-slate-950,
+[data-theme="nordic"] .min-h-screen {
+  background-color: #03141e !important;
+}
+[data-theme="nordic"] .bg-slate-900,
+[data-theme="nordic"] .bg-slate-900\/80,
+[data-theme="nordic"] .bg-slate-900\/95,
+[data-theme="nordic"] .bg-slate-900\/60,
+[data-theme="nordic"] .bg-slate-900\/50 {
+  background-color: #072130 !important;
+}
+[data-theme="nordic"] .border-slate-800,
+[data-theme="nordic"] .border-slate-800\/80,
+[data-theme="nordic"] .border-slate-800\/60 {
+  border-color: #0c4a6e !important;
+}
+[data-theme="nordic"] .border-slate-700 {
+  border-color: #0369a1 !important;
+}
+[data-theme="nordic"] .text-cyan-400,
+[data-theme="nordic"] .text-cyan-300 {
+  color: #38bdf8 !important;
+}
+[data-theme="nordic"] .border-cyan-500,
+[data-theme="nordic"] .border-cyan-500\/30,
+[data-theme="nordic"] .border-cyan-500\/40 {
+  border-color: rgba(14, 165, 233, 0.4) !important;
+}
+[data-theme="nordic"] .bg-cyan-600,
+[data-theme="nordic"] .bg-cyan-500 {
+  background-color: #0ea5e9 !important;
+}
+[data-theme="nordic"] .bg-cyan-950,
+[data-theme="nordic"] .bg-cyan-950\/80,
+[data-theme="nordic"] .bg-cyan-950\/60,
+[data-theme="nordic"] .bg-cyan-950\/50,
+[data-theme="nordic"] .bg-cyan-500\/20,
+[data-theme="nordic"] .bg-cyan-500\/10 {
+  background-color: rgba(14, 165, 233, 0.16) !important;
+}
+
+/* ========================================================= */
+/* 12. DAYLIGHT HIGH-CONTRAST (OUTDOOR SUNLIGHT READABLE)    */
+/* ========================================================= */
+[data-theme="solar"] body,
+[data-theme="solar"] .min-h-screen {
+  background-color: #f1f5f9 !important;
+  color: #0f172a !important;
+}
+[data-theme="solar"] .bg-slate-950 {
+  background-color: #e2e8f0 !important;
+  color: #0f172a !important;
+}
+[data-theme="solar"] .bg-slate-900,
+[data-theme="solar"] .bg-slate-900\/80,
+[data-theme="solar"] .bg-slate-900\/95,
+[data-theme="solar"] .bg-slate-900\/60,
+[data-theme="solar"] .bg-slate-900\/50 {
+  background-color: #ffffff !important;
+  color: #0f172a !important;
+}
+[data-theme="solar"] .border-slate-800,
+[data-theme="solar"] .border-slate-800\/80,
+[data-theme="solar"] .border-slate-800\/60 {
+  border-color: #cbd5e1 !important;
+}
+[data-theme="solar"] .border-slate-700 {
+  border-color: #94a3b8 !important;
+}
+[data-theme="solar"] .text-white {
+  color: #0f172a !important;
+}
+[data-theme="solar"] .text-slate-100,
+[data-theme="solar"] .text-slate-200 {
+  color: #1e293b !important;
+}
+[data-theme="solar"] .text-slate-300 {
+  color: #334155 !important;
+}
+[data-theme="solar"] .text-slate-400 {
+  color: #475569 !important;
+}
+[data-theme="solar"] .text-cyan-400,
+[data-theme="solar"] .text-cyan-300 {
+  color: #0284c7 !important;
+}
+[data-theme="solar"] .border-cyan-500,
+[data-theme="solar"] .border-cyan-500\/30,
+[data-theme="solar"] .border-cyan-500\/40 {
+  border-color: rgba(2, 132, 199, 0.4) !important;
+}
+[data-theme="solar"] .bg-cyan-600,
+[data-theme="solar"] .bg-cyan-500 {
+  background-color: #0284c7 !important;
+  color: #ffffff !important;
+}
+[data-theme="solar"] .bg-cyan-950,
+[data-theme="solar"] .bg-cyan-950\/80,
+[data-theme="solar"] .bg-cyan-950\/60,
+[data-theme="solar"] .bg-cyan-950\/50,
+[data-theme="solar"] .bg-cyan-500\/20,
+[data-theme="solar"] .bg-cyan-500\/10 {
+  background-color: rgba(2, 132, 199, 0.12) !important;
+}
+
+/* ========================================================= */
+/* 13. CYBERPUNK NEON                                        */
+/* ========================================================= */
+[data-theme="cyber"] body,
+[data-theme="cyber"] .bg-slate-950,
+[data-theme="cyber"] .min-h-screen {
+  background-color: #05020c !important;
+}
+[data-theme="cyber"] .bg-slate-900,
+[data-theme="cyber"] .bg-slate-900\/80,
+[data-theme="cyber"] .bg-slate-900\/95,
+[data-theme="cyber"] .bg-slate-900\/60,
+[data-theme="cyber"] .bg-slate-900\/50 {
+  background-color: #110620 !important;
+}
+[data-theme="cyber"] .border-slate-800,
+[data-theme="cyber"] .border-slate-800\/80,
+[data-theme="cyber"] .border-slate-800\/60 {
+  border-color: #500724 !important;
+}
+[data-theme="cyber"] .border-slate-700 {
+  border-color: #831843 !important;
+}
+[data-theme="cyber"] .text-cyan-400,
+[data-theme="cyber"] .text-cyan-300 {
+  color: #f472b6 !important;
+}
+[data-theme="cyber"] .border-cyan-500,
+[data-theme="cyber"] .border-cyan-500\/30,
+[data-theme="cyber"] .border-cyan-500\/40 {
+  border-color: rgba(236, 72, 153, 0.45) !important;
+}
+[data-theme="cyber"] .bg-cyan-600,
+[data-theme="cyber"] .bg-cyan-500 {
+  background-color: #ec4899 !important;
+}
+[data-theme="cyber"] .bg-cyan-950,
+[data-theme="cyber"] .bg-cyan-950\/80,
+[data-theme="cyber"] .bg-cyan-950\/60,
+[data-theme="cyber"] .bg-cyan-950\/50,
+[data-theme="cyber"] .bg-cyan-500\/20,
+[data-theme="cyber"] .bg-cyan-500\/10 {
+  background-color: rgba(236, 72, 153, 0.16) !important;
+}
+
+/* ========================================================= */
+/* 14. DESERT DUNE                                           */
+/* ========================================================= */
+[data-theme="desert"] body,
+[data-theme="desert"] .bg-slate-950,
+[data-theme="desert"] .min-h-screen {
+  background-color: #120e09 !important;
+}
+[data-theme="desert"] .bg-slate-900,
+[data-theme="desert"] .bg-slate-900\/80,
+[data-theme="desert"] .bg-slate-900\/95,
+[data-theme="desert"] .bg-slate-900\/60,
+[data-theme="desert"] .bg-slate-900\/50 {
+  background-color: #211a11 !important;
+}
+[data-theme="desert"] .border-slate-800,
+[data-theme="desert"] .border-slate-800\/80,
+[data-theme="desert"] .border-slate-800\/60 {
+  border-color: #452b0d !important;
+}
+[data-theme="desert"] .border-slate-700 {
+  border-color: #78350f !important;
+}
+[data-theme="desert"] .text-cyan-400,
+[data-theme="desert"] .text-cyan-300 {
+  color: #f59e0b !important;
+}
+[data-theme="desert"] .border-cyan-500,
+[data-theme="desert"] .border-cyan-500\/30,
+[data-theme="desert"] .border-cyan-500\/40 {
+  border-color: rgba(217, 119, 6, 0.45) !important;
+}
+[data-theme="desert"] .bg-cyan-600,
+[data-theme="desert"] .bg-cyan-500 {
+  background-color: #d97706 !important;
+}
+[data-theme="desert"] .bg-cyan-950,
+[data-theme="desert"] .bg-cyan-950\/80,
+[data-theme="desert"] .bg-cyan-950\/60,
+[data-theme="desert"] .bg-cyan-950\/50,
+[data-theme="desert"] .bg-cyan-500\/20,
+[data-theme="desert"] .bg-cyan-500\/10 {
+  background-color: rgba(217, 119, 6, 0.16) !important;
+}
+
+/* ========================================================= */
+/* 15. DEEP OCEAN TRENCH                                     */
+/* ========================================================= */
+[data-theme="ocean"] body,
+[data-theme="ocean"] .bg-slate-950,
+[data-theme="ocean"] .min-h-screen {
+  background-color: #02131b !important;
+}
+[data-theme="ocean"] .bg-slate-900,
+[data-theme="ocean"] .bg-slate-900\/80,
+[data-theme="ocean"] .bg-slate-900\/95,
+[data-theme="ocean"] .bg-slate-900\/60,
+[data-theme="ocean"] .bg-slate-900\/50 {
+  background-color: #052230 !important;
+}
+[data-theme="ocean"] .border-slate-800,
+[data-theme="ocean"] .border-slate-800\/80,
+[data-theme="ocean"] .border-slate-800\/60 {
+  border-color: #134e4a !important;
+}
+[data-theme="ocean"] .border-slate-700 {
+  border-color: #0f766e !important;
+}
+[data-theme="ocean"] .text-cyan-400,
+[data-theme="ocean"] .text-cyan-300 {
+  color: #2dd4bf !important;
+}
+[data-theme="ocean"] .border-cyan-500,
+[data-theme="ocean"] .border-cyan-500\/30,
+[data-theme="ocean"] .border-cyan-500\/40 {
+  border-color: rgba(20, 184, 166, 0.45) !important;
+}
+[data-theme="ocean"] .bg-cyan-600,
+[data-theme="ocean"] .bg-cyan-500 {
+  background-color: #14b8a6 !important;
+}
+[data-theme="ocean"] .bg-cyan-950,
+[data-theme="ocean"] .bg-cyan-950\/80,
+[data-theme="ocean"] .bg-cyan-950\/60,
+[data-theme="ocean"] .bg-cyan-950\/50,
+[data-theme="ocean"] .bg-cyan-500\/20,
+[data-theme="ocean"] .bg-cyan-500\/10 {
+  background-color: rgba(20, 184, 166, 0.16) !important;
+}
+
+/* ========================================================= */
+/* 16. CARBON STEEL                                          */
+/* ========================================================= */
+[data-theme="steel"] body,
+[data-theme="steel"] .bg-slate-950,
+[data-theme="steel"] .min-h-screen {
+  background-color: #0c0e12 !important;
+}
+[data-theme="steel"] .bg-slate-900,
+[data-theme="steel"] .bg-slate-900\/80,
+[data-theme="steel"] .bg-slate-900\/95,
+[data-theme="steel"] .bg-slate-900\/60,
+[data-theme="steel"] .bg-slate-900\/50 {
+  background-color: #171a20 !important;
+}
+[data-theme="steel"] .border-slate-800,
+[data-theme="steel"] .border-slate-800\/80,
+[data-theme="steel"] .border-slate-800\/60 {
+  border-color: #3f3f46 !important;
+}
+[data-theme="steel"] .border-slate-700 {
+  border-color: #52525b !important;
+}
+[data-theme="steel"] .text-cyan-400,
+[data-theme="steel"] .text-cyan-300 {
+  color: #facc15 !important;
+}
+[data-theme="steel"] .border-cyan-500,
+[data-theme="steel"] .border-cyan-500\/30,
+[data-theme="steel"] .border-cyan-500\/40 {
+  border-color: rgba(234, 179, 8, 0.45) !important;
+}
+[data-theme="steel"] .bg-cyan-600,
+[data-theme="steel"] .bg-cyan-500 {
+  background-color: #eab308 !important;
+  color: #0c0e12 !important;
+}
+[data-theme="steel"] .bg-cyan-950,
+[data-theme="steel"] .bg-cyan-950\/80,
+[data-theme="steel"] .bg-cyan-950\/60,
+[data-theme="steel"] .bg-cyan-950\/50,
+[data-theme="steel"] .bg-cyan-500\/20,
+[data-theme="steel"] .bg-cyan-500\/10 {
+  background-color: rgba(234, 179, 8, 0.16) !important;
+}
+
+/* ========================================================= */
+/* COMPACT DENSITY MODE                                      */
+/* ========================================================= */
+[data-compact="true"] table td {
+  padding-top: 0.35rem !important;
+  padding-bottom: 0.35rem !important;
+}
+
+[data-compact="true"] table th {
+  padding-top: 0.45rem !important;
+  padding-bottom: 0.45rem !important;
+}

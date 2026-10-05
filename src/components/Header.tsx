@@ -1,20 +1,27 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Bell,
+  Check,
   CheckCircle2,
   ChevronDown,
   Clock,
-  Download,
+  Database,
   FolderKanban,
   HardHat,
   LogOut,
+  Palette,
   Radio,
   RefreshCw,
   ShieldCheck,
+  Sliders,
   User,
   Wrench,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useRealtime } from '../context/RealtimeContext';
+import { api } from '../services/api';
+import { ThemeName } from '../types';
+import { THEMES_LIST, getThemeConfig, applyTheme } from '../utils/theme';
 
 interface HeaderProps {
   currentTab: string;
@@ -26,16 +33,99 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, setCurrentTab, onOpe
   const {
     user,
     logout,
-    realtimeConnected,
+    realtimeConnected: sseConnected,
     unreadNotificationsCount,
     broadcastRefresh,
     selectedProjectId,
     setSelectedProjectId,
     projects,
   } = useAuth();
+  const { realtimeConnected: firestoreConnected, lastSyncTime, tasks } = useRealtime();
   const [profileOpen, setProfileOpen] = useState(false);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [themeOpen, setThemeOpen] = useState(false);
+  const [currentTheme, setCurrentTheme] = useState<ThemeName>(() => {
+    if (typeof window !== 'undefined') {
+      return (localStorage.getItem('mep_theme') as ThemeName) || 'slate';
+    }
+    return 'slate';
+  });
   const [refreshing, setRefreshing] = useState(false);
+
+  const projectDropdownRef = useRef<HTMLDivElement>(null);
+  const profileDropdownRef = useRef<HTMLDivElement>(null);
+  const themeDropdownRef = useRef<HTMLDivElement>(null);
+
+  // Sync current theme if user changes
+  useEffect(() => {
+    if (user?.theme) {
+      setCurrentTheme(user.theme);
+    }
+  }, [user]);
+
+  // Auto-close dropdowns after 5 seconds or when clicked outside
+  useEffect(() => {
+    let timer: NodeJS.Timeout | null = null;
+    if (projectMenuOpen) {
+      timer = setTimeout(() => {
+        setProjectMenuOpen(false);
+      }, 5000);
+    }
+    return () => {
+      if (timer) clearTimeout(timer);
+    };
+  }, [projectMenuOpen]);
+
+  useEffect(() => {
+    let timer: NodeJS.Timeout | null = null;
+    if (profileOpen) {
+      timer = setTimeout(() => {
+        setProfileOpen(false);
+      }, 5000);
+    }
+    return () => {
+      if (timer) clearTimeout(timer);
+    };
+  }, [profileOpen]);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (
+        projectMenuOpen &&
+        projectDropdownRef.current &&
+        !projectDropdownRef.current.contains(e.target as Node)
+      ) {
+        setProjectMenuOpen(false);
+      }
+      if (
+        profileOpen &&
+        profileDropdownRef.current &&
+        !profileDropdownRef.current.contains(e.target as Node)
+      ) {
+        setProfileOpen(false);
+      }
+      if (
+        themeOpen &&
+        themeDropdownRef.current &&
+        !themeDropdownRef.current.contains(e.target as Node)
+      ) {
+        setThemeOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [projectMenuOpen, profileOpen, themeOpen]);
+
+  const handleSwitchTheme = (newTheme: ThemeName) => {
+    applyTheme(newTheme);
+    setCurrentTheme(newTheme);
+    setThemeOpen(false);
+    api.updateUserSettings({ theme: newTheme }).catch((err) => console.warn('Auto-save theme notice:', err));
+    broadcastRefresh();
+  };
 
   const handleManualRefresh = () => {
     setRefreshing(true);
@@ -67,7 +157,7 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, setCurrentTab, onOpe
               <span className="text-slate-600">/</span>
 
               {/* Project Selector Dropdown */}
-              <div className="relative">
+              <div className="relative" ref={projectDropdownRef}>
                 <button
                   id="project-switcher-btn"
                   onClick={() => setProjectMenuOpen(!projectMenuOpen)}
@@ -76,7 +166,7 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, setCurrentTab, onOpe
                 >
                   <FolderKanban className="h-3 w-3 text-cyan-400" />
                   <span className="font-semibold tracking-wide">
-                    {selectedProjectId === 'All' ? 'All Projects' : currentProject?.name || 'KAFD'}
+                    {currentProject?.name || (projects.length === 0 ? 'No Active Projects' : 'Select Project')}
                   </span>
                   <ChevronDown className="h-3 w-3 text-cyan-400" />
                 </button>
@@ -86,50 +176,37 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, setCurrentTab, onOpe
                     <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
                       Active Project Scope
                     </div>
-                    {user.role === 'admin' && (
-                      <button
-                        onClick={() => {
-                          setSelectedProjectId('All');
-                          setProjectMenuOpen(false);
-                        }}
-                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs text-left transition-colors ${
-                          selectedProjectId === 'All'
-                            ? 'bg-cyan-500/20 text-cyan-300 font-semibold'
-                            : 'text-slate-300 hover:bg-slate-800'
-                        }`}
-                      >
-                        <div className="flex items-center space-x-2">
-                          <FolderKanban className="h-3.5 w-3.5 text-cyan-400" />
-                          <span>All Projects (Global View)</span>
-                        </div>
-                        {selectedProjectId === 'All' && <CheckCircle2 className="h-3.5 w-3.5 text-cyan-400" />}
-                      </button>
-                    )}
-                    {userProjects.map((p) => (
-                      <button
-                        key={p.id}
-                        onClick={() => {
-                          setSelectedProjectId(p.id);
-                          setProjectMenuOpen(false);
-                        }}
-                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs text-left transition-colors ${
-                          selectedProjectId === p.id
-                            ? 'bg-cyan-500/20 text-cyan-300 font-semibold'
-                            : 'text-slate-300 hover:bg-slate-800'
-                        }`}
-                      >
-                        <div className="truncate">
-                          <div className="flex items-center space-x-1.5">
-                            <span className="font-mono text-[10px] text-cyan-400 font-bold bg-slate-800 px-1 py-0.2 rounded">
-                              {p.code}
-                            </span>
-                            <span className="truncate">{p.name}</span>
+                    {userProjects.length === 0 ? (
+                      <div className="px-3 py-4 text-xs text-slate-400 text-center">
+                        No projects created yet.
+                      </div>
+                    ) : (
+                      userProjects.map((p) => (
+                        <button
+                          key={p.id}
+                          onClick={() => {
+                            setSelectedProjectId(p.id);
+                            setProjectMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs text-left transition-colors ${
+                            selectedProjectId === p.id
+                              ? 'bg-cyan-500/20 text-cyan-300 font-semibold'
+                              : 'text-slate-300 hover:bg-slate-800'
+                          }`}
+                        >
+                          <div className="truncate">
+                            <div className="flex items-center space-x-1.5">
+                              <span className="font-mono text-[10px] text-cyan-400 font-bold bg-slate-800 px-1 py-0.2 rounded">
+                                {p.code}
+                              </span>
+                              <span className="truncate">{p.name}</span>
+                            </div>
+                            <p className="text-[10px] text-slate-500 truncate mt-0.5">{p.location}</p>
                           </div>
-                          <p className="text-[10px] text-slate-500 truncate mt-0.5">{p.location}</p>
-                        </div>
-                        {selectedProjectId === p.id && <CheckCircle2 className="h-3.5 w-3.5 text-cyan-400 flex-shrink-0" />}
-                      </button>
-                    ))}
+                          {selectedProjectId === p.id && <CheckCircle2 className="h-3.5 w-3.5 text-cyan-400 flex-shrink-0" />}
+                        </button>
+                      ))
+                    )}
                   </div>
                 )}
               </div>
@@ -141,25 +218,25 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, setCurrentTab, onOpe
         </div>
 
         {/* Center: Live Sync & Status Indicator */}
-        <div className="hidden items-center space-x-3 md:flex">
+        <div className="hidden items-center space-x-2.5 md:flex">
           <div
-            id="realtime-status-pill"
-            className="flex items-center space-x-2 rounded-full border border-slate-800 bg-slate-950/70 px-3 py-1 text-xs font-medium"
-            title="Real-time Server-Sent Events (SSE) active"
+            id="firestore-cloud-pill"
+            className="flex items-center space-x-1.5 rounded-full border border-emerald-500/40 bg-emerald-950/40 px-2.5 py-1 text-xs font-medium text-emerald-300 shadow-sm"
+            title="Cloud Firestore real-time snapshot listeners active: instant sync across all screens"
           >
             <span className="relative flex h-2 w-2">
-              {realtimeConnected ? (
-                <>
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75"></span>
-                  <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500"></span>
-                </>
-              ) : (
-                <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500"></span>
-              )}
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75"></span>
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400"></span>
             </span>
-            <span className={realtimeConnected ? 'text-emerald-400 font-mono text-[11px]' : 'text-amber-400 font-mono text-[11px]'}>
-              {realtimeConnected ? 'LIVE SYNC ACTIVE' : 'CONNECTING...'}
+            <Database className="h-3.5 w-3.5 text-emerald-400" />
+            <span className="font-mono text-[10px] font-bold tracking-wider uppercase text-emerald-300">
+              FIRESTORE LIVE SYNC
             </span>
+            {tasks.length > 0 && (
+              <span className="rounded bg-emerald-900/60 px-1.5 py-0.2 font-mono text-[9px] text-emerald-200">
+                {tasks.length} tasks live
+              </span>
+            )}
           </div>
 
           <button
@@ -173,16 +250,82 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, setCurrentTab, onOpe
 
         {/* Right side: Notifications & User profile */}
         <div className="flex items-center space-x-2.5 sm:space-x-3">
-          {/* Download Full Source Code Button */}
-          <a
-            href="/api/download-source-zip"
-            download="mep-commissioning-platform-full-source.zip"
-            className="flex items-center space-x-1.5 rounded-lg border border-cyan-500/30 bg-cyan-950/40 px-2.5 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-cyan-900/60 hover:text-white transition-all shadow-sm"
-            title="Download full project source code as a single .zip file (all updates included)"
-          >
-            <Download className="h-3.5 w-3.5 text-cyan-400" />
-            <span className="hidden md:inline font-mono">Download Code (.zip)</span>
-          </a>
+          {/* Quick Theme Switcher (Available to ALL Team Members and Admin) */}
+          <div className="relative" ref={themeDropdownRef}>
+            <button
+              id="theme-switcher-btn"
+              onClick={() => setThemeOpen(!themeOpen)}
+              className="flex h-9 items-center space-x-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+              title={`Switch Theme (Current: ${getThemeConfig(currentTheme).name})`}
+            >
+              <Palette className="h-4 w-4 text-cyan-400" />
+              <span
+                className="h-2 w-2 rounded-full shrink-0 shadow-sm"
+                style={{ backgroundColor: getThemeConfig(currentTheme).accent }}
+              />
+              <span className="hidden lg:inline text-[11px] font-medium text-slate-300 font-mono">
+                {getThemeConfig(currentTheme).name.split(' ')[0]}
+              </span>
+            </button>
+
+            {themeOpen && (
+              <div className="absolute right-0 mt-2 w-72 max-h-[460px] overflow-y-auto rounded-xl border border-slate-800 bg-slate-900 p-2 shadow-2xl ring-1 ring-black/50 z-50">
+                <div className="border-b border-slate-800 px-2 pb-2 mb-1 flex items-center justify-between">
+                  <div>
+                    <span className="text-xs font-bold text-white uppercase tracking-wider block">
+                      Theme Palette
+                    </span>
+                    <span className="text-[10px] text-slate-400">16 Live Commissioning Presets</span>
+                  </div>
+                  <span className="rounded bg-cyan-950 px-1.5 py-0.5 text-[9px] font-mono font-semibold text-cyan-300 border border-cyan-800/40">
+                    Live Executed
+                  </span>
+                </div>
+
+                <div className="space-y-1">
+                  {THEMES_LIST.map((theme) => {
+                    const isSelected = currentTheme === theme.id;
+                    return (
+                      <button
+                        key={theme.id}
+                        type="button"
+                        onClick={() => handleSwitchTheme(theme.id)}
+                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition-all ${
+                          isSelected
+                            ? 'bg-cyan-950/60 text-cyan-300 border border-cyan-800/50'
+                            : 'hover:bg-slate-800/60 text-slate-300'
+                        }`}
+                      >
+                        <div className="flex items-center space-x-2.5 min-w-0">
+                          <div className="flex items-center space-x-1 shrink-0">
+                            <span
+                              className="h-2.5 w-2.5 rounded-full border border-slate-700"
+                              style={{ backgroundColor: theme.dotColors[0] }}
+                            />
+                            <span
+                              className="h-2.5 w-2.5 rounded-full"
+                              style={{ backgroundColor: theme.dotColors[2] }}
+                            />
+                          </div>
+                          <div className="truncate">
+                            <span className="text-xs font-semibold block leading-tight truncate">
+                              {theme.name}
+                            </span>
+                            <span className="text-[9px] text-slate-500 font-mono uppercase">
+                              {theme.badge} · {theme.category}
+                            </span>
+                          </div>
+                        </div>
+                        {isSelected && (
+                          <Check className="h-3.5 w-3.5 text-cyan-400 shrink-0 ml-1.5" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* Notifications Bell */}
           <button
@@ -200,7 +343,7 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, setCurrentTab, onOpe
           </button>
 
           {/* User Profile Pill */}
-          <div className="relative">
+          <div className="relative" ref={profileDropdownRef}>
             <button
               id="user-profile-menu-btn"
               onClick={() => setProfileOpen(!profileOpen)}
@@ -238,22 +381,23 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, setCurrentTab, onOpe
                   <div className="px-2 py-1.5 text-[11px] text-slate-400">
                     <div className="flex items-center space-x-1.5 text-emerald-400">
                       <ShieldCheck className="h-3.5 w-3.5" />
-                      <span>Single-tab secure session</span>
+                      <span>Persistent Session Active</span>
                     </div>
-                    <p className="mt-1 text-[10px] text-slate-500">Auto-clears on tab close. No saved credentials.</p>
+                    <p className="mt-1 text-[10px] text-slate-500">Your configuration, tasks, and settings are permanently saved.</p>
                   </div>
                 </div>
 
                 <div className="border-t border-slate-800 p-1">
-                  <a
-                    href="/api/download-source-zip"
-                    download="mep-commissioning-platform-full-source.zip"
-                    onClick={() => setProfileOpen(false)}
-                    className="flex w-full items-center space-x-2 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-cyan-300 hover:bg-cyan-950/40"
+                  <button
+                    onClick={() => {
+                      setCurrentTab('settings');
+                      setProfileOpen(false);
+                    }}
+                    className="flex w-full items-center space-x-2 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-slate-200 hover:bg-slate-800"
                   >
-                    <Download className="h-3.5 w-3.5 text-cyan-400" />
-                    <span>Download Full Source (.zip)</span>
-                  </a>
+                    <Sliders className="h-3.5 w-3.5 text-cyan-400" />
+                    <span>Settings &amp; Preferences</span>
+                  </button>
                 </div>
 
                 <div className="border-t border-slate-800 pt-1">

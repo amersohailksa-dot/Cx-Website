@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
 import {
   ATPCode,
@@ -49,6 +50,7 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
   onNavigateToReview,
 }) => {
   const { user, triggerRefresh, broadcastRefresh } = useAuth();
+  const { tasks: liveTasks, teamMembers: liveUsers } = useRealtime();
   const [tasks, setTasks] = useState<TaskAssignment[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -69,16 +71,30 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
   const [activeUsers, setActiveUsers] = useState<User[]>([]);
   const [actionLoading, setActionLoading] = useState<boolean>(false);
 
+  // Instant reactive synchronization from Firestore real-time snapshot
+  useEffect(() => {
+    if (liveTasks) {
+      setTasks(liveTasks);
+      setLoading(false);
+    }
+  }, [liveTasks]);
+
+  useEffect(() => {
+    if (liveUsers) {
+      setActiveUsers(liveUsers.filter((u) => u.active !== false));
+    }
+  }, [liveUsers]);
+
   const loadAssignments = async () => {
     try {
-      setLoading(true);
+      if (tasks.length === 0 && liveTasks.length === 0) setLoading(true);
       setError(null);
       const [asgList, chkList, userList] = await Promise.all([
         api.getAssignments(),
         api.getChecklists(),
         api.getUsers(),
       ]);
-      setTasks(asgList);
+      if (liveTasks.length === 0) setTasks(asgList);
       setAllChecklists(chkList);
       setActiveUsers(userList.filter((u) => u.active));
     } catch (err: any) {
@@ -103,7 +119,7 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
       broadcastRefresh();
       await loadAssignments();
     } catch (err: any) {
-      alert(err.message || 'Failed to remove task');
+      setError(err.message || 'Failed to remove task');
     } finally {
       setActionLoading(false);
     }
@@ -790,6 +806,7 @@ const EditTaskModal: React.FC<EditTaskModalProps> = ({
                 <option value="Returned for Correction">Returned for Correction</option>
                 <option value="Retest Required">Retest Required</option>
                 <option value="Completed–Pass">Completed–Pass</option>
+                <option value="Cancelled">Cancelled</option>
               </select>
             </div>
           </div>

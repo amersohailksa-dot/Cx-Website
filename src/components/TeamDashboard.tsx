@@ -16,6 +16,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
 import { TaskAssignment } from '../types';
 
@@ -26,14 +27,27 @@ interface TeamDashboardProps {
 
 export const TeamDashboard: React.FC<TeamDashboardProps> = ({ onOpenExecution, onViewDetails }) => {
   const { user, triggerRefresh, broadcastRefresh } = useAuth();
+  const { tasks: liveTasks, realtimeConnected } = useRealtime();
   const [tasks, setTasks] = useState<TaskAssignment[]>([]);
   const [loading, setLoading] = useState(true);
   const [filterTab, setFilterTab] = useState<string>('All');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
 
+  // Real-time synchronization whenever Firestore snapshot fires
+  useEffect(() => {
+    if (liveTasks) {
+      const myTasks =
+        user?.role === 'admin'
+          ? liveTasks
+          : liveTasks.filter((t) => t.assignedToUserId === user?.id);
+      setTasks(myTasks);
+      setLoading(false);
+    }
+  }, [liveTasks, user]);
+
   const loadTasks = async () => {
     try {
-      setLoading(true);
+      if (tasks.length === 0) setLoading(true);
       const data = await api.getAssignments();
       setTasks(data);
     } catch (err) {
@@ -47,14 +61,16 @@ export const TeamDashboard: React.FC<TeamDashboardProps> = ({ onOpenExecution, o
     loadTasks();
   }, [triggerRefresh]);
 
+  const [actionError, setActionError] = useState<string | null>(null);
+
   const handleAccept = async (id: string) => {
     try {
+      setActionError(null);
       setActionLoading(id);
       await api.acceptAssignment(id);
       broadcastRefresh();
-      await loadTasks();
     } catch (err: any) {
-      alert(err.message || 'Failed to accept task');
+      setActionError(err.message || 'Failed to accept task');
     } finally {
       setActionLoading(null);
     }
@@ -62,12 +78,13 @@ export const TeamDashboard: React.FC<TeamDashboardProps> = ({ onOpenExecution, o
 
   const handleStart = async (id: string) => {
     try {
+      setActionError(null);
       setActionLoading(id);
       await api.startTest(id);
       broadcastRefresh();
       onOpenExecution(id);
     } catch (err: any) {
-      alert(err.message || 'Failed to start test');
+      setActionError(err.message || 'Failed to start test');
     } finally {
       setActionLoading(null);
     }

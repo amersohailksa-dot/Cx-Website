@@ -13,11 +13,13 @@ import { ProjectsManager } from './components/ProjectsManager';
 import { ReportsManager } from './components/ReportsManager';
 import { ReviewApprovalsView } from './components/ReviewApprovalsView';
 import { ScheduleCalendar } from './components/ScheduleCalendar';
+import { SettingsManager } from './components/SettingsManager';
 import { TeamDashboard } from './components/TeamDashboard';
 import { TeamManager } from './components/TeamManager';
 import { TaskAssignmentsManager } from './components/TaskAssignmentsManager';
 import { TestExecutionModal } from './components/TestExecutionModal';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { RealtimeProvider } from './context/RealtimeContext';
 import { NavTab } from './types';
 
 const AppContent: React.FC = () => {
@@ -93,6 +95,7 @@ const AppContent: React.FC = () => {
             {currentTab === 'reports' && <ReportsManager />}
             {currentTab === 'team' && <TeamManager />}
             {currentTab === 'projects' && <ProjectsManager />}
+            {currentTab === 'settings' && <SettingsManager />}
             {currentTab === 'audit' && <AuditLogViewer />}
           </>
         ) : (
@@ -112,6 +115,7 @@ const AppContent: React.FC = () => {
               />
             )}
             {currentTab === 'checklists' && <ChecklistsManager />}
+            {currentTab === 'settings' && <SettingsManager />}
           </>
         )}
       </main>
@@ -152,7 +156,9 @@ const AppContent: React.FC = () => {
 export default function App() {
   return (
     <AuthProvider>
-      <AppContent />
+      <RealtimeProvider>
+        <AppContent />
+      </RealtimeProvider>
     </AuthProvider>
   );
 }

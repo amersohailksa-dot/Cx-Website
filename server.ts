@@ -2,10 +2,16 @@ import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { apiRouter } from './server/routes.js';
+import { dbService } from './server/db.js';
 
 async function startServer() {
   const app = express();
   const PORT = 3000;
+
+  // Ensure Cloud Firestore database layer is fully hydrated and verified
+  console.log('[MEP System] Synchronizing and verifying Cloud Firestore database...');
+  await dbService.waitForReady();
+  console.log('[MEP System] Cloud Firestore database ready and verified!');
 
   // Body parser with 50mb limit for site inspection photos and reports
   app.use(express.json({ limit: '50mb' }));

@@ -12,10 +12,12 @@ import {
   LayoutDashboard,
   PlusCircle,
   ShieldAlert,
+  Sliders,
   Users,
   Wrench,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useRealtime } from '../context/RealtimeContext';
 
 interface NavigationProps {
   currentTab: string;
@@ -31,23 +33,32 @@ interface NavItem {
 }
 
 export const Navigation: React.FC<NavigationProps> = ({ currentTab, setCurrentTab, pendingReviewCount = 0 }) => {
-  const { user } = useAuth();
+  const { user, selectedProjectId } = useAuth();
+  const { equipment, tasks } = useRealtime();
 
   if (!user) return null;
 
   const isAdmin = user.role === 'admin';
+  const currentProjectEquipment =
+    selectedProjectId && selectedProjectId !== 'All'
+      ? equipment.filter((e) => e.projectId === selectedProjectId)
+      : equipment;
+  const equipmentCount = currentProjectEquipment.length;
+  const eqLabel = equipmentCount > 0 ? `Equipment Dictionary (${equipmentCount})` : 'Equipment Dictionary';
+  const effectiveReviewCount = pendingReviewCount || tasks.filter((t) => t.status === 'Submitted for Review').length;
 
   const adminTabs: NavItem[] = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'team', label: 'Team Members', icon: Users },
     { id: 'projects', label: 'Projects Manager', icon: FolderKanban },
-    { id: 'review', label: 'Review & Approvals', icon: FileCheck2, badge: pendingReviewCount },
+    { id: 'review', label: 'Review & Approvals', icon: FileCheck2, badge: effectiveReviewCount },
     { id: 'assign', label: 'Task Assignments', icon: PlusCircle },
     { id: 'cas', label: 'CAS Master Schedule', icon: FileSpreadsheet },
-    { id: 'equipment', label: 'Equipment Dictionary (844)', icon: Wrench },
+    { id: 'equipment', label: eqLabel, icon: Wrench },
     { id: 'schedule', label: 'Schedule Calendar', icon: Calendar },
     { id: 'checklists', label: 'Checklists & Protocols', icon: CheckSquare },
     { id: 'reports', label: 'Reports & Export', icon: BarChart3 },
+    { id: 'settings', label: 'Settings & Preferences', icon: Sliders },
     { id: 'audit', label: 'Audit Log', icon: History },
   ];
 
@@ -55,8 +66,9 @@ export const Navigation: React.FC<NavigationProps> = ({ currentTab, setCurrentTa
     { id: 'my-dashboard', label: 'My Dashboard', icon: LayoutDashboard },
     { id: 'my-tasks', label: 'My Assigned Tasks', icon: ClipboardList },
     { id: 'schedule', label: 'Schedule Calendar', icon: Calendar },
-    { id: 'equipment', label: 'Equipment Dictionary', icon: Wrench },
+    { id: 'equipment', label: eqLabel, icon: Wrench },
     { id: 'checklists', label: 'Reference Checklists', icon: CheckSquare },
+    { id: 'settings', label: 'Settings & Preferences', icon: Sliders },
   ];
 
   const tabs = isAdmin ? adminTabs : memberTabs;

@@ -9,24 +9,33 @@ import {
   CASActivity,
   Checklist,
   DashboardMetrics,
+  Discipline,
   DisciplineType,
   EquipmentItem,
   NotificationItem,
   Project,
+  SystemSettings,
   TaskAssignment,
   TaskStatus,
   TestExecution,
   User,
   UserRole,
+  UserSettings,
+  ThemeName,
 } from '../src/types.js';
 import { hashPassword } from './crypto.js';
 import { MEP_EQUIPMENT_LEGEND } from './mepLegend.js';
 import { realtimeHub } from './realtime.js';
+import { firestoreService } from './firestoreService.js';
 
 interface DatabaseSchema {
+  isInitialized?: boolean;
+  isCleanZero?: boolean;
   users: User[];
   userCredentials: Record<string, string>; // userId -> password_hash
   activeSessions?: Record<string, { userId: string; createdAt: number }>;
+  userSettings?: Record<string, UserSettings>; // userId -> UserSettings
+  systemSettings?: SystemSettings;
   projects: Project[];
   buildings: BuildingArea[];
   equipment: EquipmentItem[];
@@ -41,11 +50,15 @@ interface DatabaseSchema {
 
 const DATA_DIR = path.join(process.cwd(), '.data');
 const DB_FILE = path.join(DATA_DIR, 'mep_database.json');
+const BACKUP_FILE = path.join(DATA_DIR, 'mep_database.json.bak');
 
 class DatabaseService {
   private db: DatabaseSchema = {
+    isInitialized: true,
     users: [],
     userCredentials: {},
+    activeSessions: {},
+    userSettings: {},
     projects: [],
     buildings: [],
     equipment: [],
@@ -60,34 +73,153 @@ class DatabaseService {
 
   // In-memory active tokens for session authentication
   private activeSessions: Map<string, { userId: string; createdAt: number }> = new Map();
+  private readyPromise: Promise<void>;
 
   constructor() {
-    this.init();
+    this.readyPromise = this.init();
   }
 
-  private init() {
+  public async waitForReady(): Promise<void> {
+    await this.readyPromise;
+  }
+
+  private async init(): Promise<void> {
     try {
       if (!fs.existsSync(DATA_DIR)) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
       }
 
+      let loaded = false;
+
+      // Read local database file first as a reliable disk backup
+      let localData: Partial<DatabaseSchema> | null = null;
       if (fs.existsSync(DB_FILE)) {
-        const raw = fs.readFileSync(DB_FILE, 'utf-8');
-        this.db = JSON.parse(raw);
-        this.migrateToKAFD();
-        this.repairAssignmentsAndNotifications();
-        console.log(`[DB] Loaded ${this.db.equipment.length} equipment units, ${this.db.casActivities.length} CAS activities.`);
-      } else {
-        console.log('[DB] Seeding new MEP Commissioning database...');
+        try {
+          const raw = fs.readFileSync(DB_FILE, 'utf-8');
+          if (raw && raw.trim().length > 0) {
+            const parsed = JSON.parse(raw);
+            if (parsed && Array.isArray(parsed.users) && parsed.users.length > 0) {
+              localData = parsed;
+              console.log(`[DB] Read local disk backup: ${localData!.users?.length} users, ${localData!.projects?.length || 0} projects, ${localData!.equipment?.length || 0} equipment.`);
+            }
+          }
+        } catch (readErr) {
+          console.error('[DB] Error reading main database file:', readErr);
+        }
+      }
+
+      // 1. Check Google Cloud Firestore
+      let firestoreData: Partial<DatabaseSchema> | null = null;
+      try {
+        console.log('[DB] Checking Cloud Firestore for persistent records...');
+        const fsData = await firestoreService.loadFromFirestore();
+        if (fsData && fsData.users && fsData.users.length > 0) {
+          firestoreData = fsData;
+        }
+      } catch (firestoreErr) {
+        console.warn('[DB] Notice loading from Cloud Firestore:', firestoreErr);
+      }
+
+      // Smart Merge: prevent data loss. For each entity, choose the more complete source
+      if (firestoreData || localData) {
+        const base = firestoreData || localData!;
+        const fallback = localData || firestoreData!;
+
+        this.db = {
+          isInitialized: true,
+          users: (firestoreData?.users && firestoreData.users.length > 0) ? firestoreData.users : (fallback.users || []),
+          userCredentials: { ...(fallback.userCredentials || {}), ...(firestoreData?.userCredentials || {}) },
+          userSettings: { ...(fallback.userSettings || {}), ...(firestoreData?.userSettings || {}) },
+          systemSettings: firestoreData?.systemSettings || fallback.systemSettings,
+          activeSessions: { ...(fallback.activeSessions || {}), ...(firestoreData?.activeSessions || {}) },
+          // Choose whichever has projects
+          projects: (firestoreData?.projects && firestoreData.projects.length >= (fallback.projects?.length || 0))
+            ? firestoreData.projects
+            : (fallback.projects || []),
+          // Choose whichever has buildings
+          buildings: (firestoreData?.buildings && firestoreData.buildings.length >= (fallback.buildings?.length || 0))
+            ? firestoreData.buildings
+            : (fallback.buildings || []),
+          // Choose whichever has equipment
+          equipment: (firestoreData?.equipment && firestoreData.equipment.length >= (fallback.equipment?.length || 0))
+            ? firestoreData.equipment
+            : (fallback.equipment || []),
+          // Choose whichever has CAS activities
+          casActivities: (firestoreData?.casActivities && firestoreData.casActivities.length >= (fallback.casActivities?.length || 0))
+            ? firestoreData.casActivities
+            : (fallback.casActivities || []),
+          // Choose whichever has checklists
+          checklists: (firestoreData?.checklists && firestoreData.checklists.length >= (fallback.checklists?.length || 0))
+            ? firestoreData.checklists
+            : (fallback.checklists || []),
+          // Choose whichever has assignments
+          assignments: (firestoreData?.assignments && firestoreData.assignments.length >= (fallback.assignments?.length || 0))
+            ? firestoreData.assignments
+            : (fallback.assignments || []),
+          executions: (firestoreData?.executions && firestoreData.executions.length >= (fallback.executions?.length || 0))
+            ? firestoreData.executions
+            : (fallback.executions || []),
+          approvals: (firestoreData?.approvals && firestoreData.approvals.length >= (fallback.approvals?.length || 0))
+            ? firestoreData.approvals
+            : (fallback.approvals || []),
+          notifications: (firestoreData?.notifications && firestoreData.notifications.length >= (fallback.notifications?.length || 0))
+            ? firestoreData.notifications
+            : (fallback.notifications || []),
+          auditLog: (firestoreData?.auditLog && firestoreData.auditLog.length >= (fallback.auditLog?.length || 0))
+            ? firestoreData.auditLog
+            : (fallback.auditLog || []),
+        };
+        loaded = true;
+        console.log(`[DB] Successfully synchronized database state: ${this.db.users.length} users, ${this.db.projects.length} projects, ${this.db.equipment.length} equipment, ${this.db.casActivities.length} CAS activities.`);
+
+        // If local disk had more projects or equipment than Firestore, sync them to Firestore immediately
+        if (localData?.equipment && localData.equipment.length > (firestoreData?.equipment?.length || 0)) {
+          firestoreService.saveEquipmentChunks(this.db.equipment).catch((err) => console.error('[Firestore] Error syncing equipment:', err));
+        }
+        if (localData?.casActivities && localData.casActivities.length > (firestoreData?.casActivities?.length || 0)) {
+          firestoreService.saveCASChunks(this.db.casActivities).catch((err) => console.error('[Firestore] Error syncing CAS:', err));
+        }
+        if (localData?.projects && localData.projects.length > (firestoreData?.projects?.length || 0)) {
+          for (const p of this.db.projects) {
+            firestoreService.saveProject(p).catch((err) => console.error('[Firestore] Error syncing project:', err));
+          }
+        }
+      }
+
+      // Ensure database is initialized with admin user if empty
+      if (!this.db.users || this.db.users.length === 0) {
+        console.log('[DB] No user accounts found. Initializing clean zero database with primary admin user...');
         this.seedInitialDatabase();
-        this.repairAssignmentsAndNotifications();
-        this.persist();
+      }
+
+      // Ensure collections are initialized as arrays/objects
+      if (!this.db.projects) this.db.projects = [];
+      if (!this.db.buildings) this.db.buildings = [];
+      if (!this.db.equipment) this.db.equipment = [];
+      if (!this.db.casActivities) this.db.casActivities = [];
+      if (!this.db.assignments) this.db.assignments = [];
+      if (!this.db.executions) this.db.executions = [];
+      if (!this.db.approvals) this.db.approvals = [];
+      if (!this.db.notifications) this.db.notifications = [];
+      if (!this.db.auditLog) this.db.auditLog = [];
+      if (!this.db.userSettings) this.db.userSettings = {};
+      if (!this.db.activeSessions) this.db.activeSessions = {};
+      if (!this.db.isInitialized) this.db.isInitialized = true;
+
+      // Deduplicate equipment dictionary to ensure single clean unit in scope
+      await this.deduplicateEquipment();
+
+      // Sanitize any orphaned CAS activities and synchronize equipment status with existing assignments
+      await this.sanitizeOrphanedCASAndEquipment();
+
+      this.persistLocalOnly();
+
+      // Hydrate active sessions into in-memory cache
+      for (const [token, session] of Object.entries(this.db.activeSessions || {})) {
+        this.activeSessions.set(token, session);
       }
     } catch (err) {
-      console.error('[DB] Error initializing database:', err);
-      this.seedInitialDatabase();
-      this.repairAssignmentsAndNotifications();
-      this.persist();
+      console.error('[DB] Critical error in database init:', err);
     }
   }
 
@@ -195,393 +327,180 @@ class DatabaseService {
     }
   }
 
-  private migrateToKAFD() {
+  public async deduplicateEquipment(): Promise<void> {
+    if (!this.db.equipment || this.db.equipment.length === 0) return;
+    const seen = new Map<string, EquipmentItem>();
+    const cleaned: EquipmentItem[] = [];
+    for (const eq of this.db.equipment) {
+      const key = `${eq.projectId || ''}::${(eq.tag || '').trim().toUpperCase()}`;
+      if (!seen.has(key)) {
+        seen.set(key, eq);
+        cleaned.push(eq);
+      } else {
+        const existing = seen.get(key)!;
+        if (eq.atpPhases && eq.atpPhases.length > 0) {
+          existing.atpPhases = Array.from(new Set([...(existing.atpPhases || []), ...eq.atpPhases]));
+        }
+        if (eq.atpStatusMap) {
+          existing.atpStatusMap = { ...(existing.atpStatusMap || {}), ...eq.atpStatusMap };
+        }
+      }
+    }
+    if (cleaned.length !== this.db.equipment.length) {
+      console.log(`[DB] Deduplicated equipment list: removed ${this.db.equipment.length - cleaned.length} duplicate items (now ${cleaned.length} unique units).`);
+      this.db.equipment = cleaned;
+      this.persist();
+      try {
+        await firestoreService.saveEquipmentChunks(this.db.equipment);
+      } catch (err) {
+        console.error('[Firestore] Error saving deduplicated equipment chunks:', err);
+      }
+    }
+  }
+
+  public async sanitizeOrphanedCASAndEquipment(): Promise<void> {
+    if (!this.db.casActivities) return;
     let changed = false;
 
-    // 1. Ensure KAFD project as primary
-    const defaultProj = this.db.projects.find((p) => p.id === 'prj-01' || p.code === 'BAN-CX-01' || p.name.includes('Burj Al-Noor'));
-    if (defaultProj) {
-      defaultProj.name = 'KAFD';
-      defaultProj.code = 'KAFD';
-      defaultProj.description = 'King Abdullah Financial District (KAFD) MEP Testing & Commissioning';
-      defaultProj.client = 'KAFD Development & Management Company';
-      defaultProj.location = 'King Abdullah Financial District, Riyadh';
-      defaultProj.leadCommissioningAgent = defaultProj.leadCommissioningAgent || 'Amersohail';
-      changed = true;
-    } else if (this.db.projects.length === 0) {
-      this.db.projects.push({
-        id: 'prj-01',
-        name: 'KAFD',
-        code: 'KAFD',
-        description: 'King Abdullah Financial District (KAFD) MEP Testing & Commissioning',
-        client: 'KAFD Development & Management Company',
-        location: 'King Abdullah Financial District, Riyadh',
-        status: 'Active',
-        archived: false,
-        startDate: '2026-01-10',
-        targetCompletionDate: '2026-12-30',
-        leadCommissioningAgent: 'Amersohail',
-        createdAt: new Date().toISOString(),
-      });
-      changed = true;
-    }
+    // 1. Sanitize CAS Activities whose linked tasks were deleted or cancelled
+    for (const cas of this.db.casActivities) {
+      if (cas.status !== 'Planned') {
+        const correspondingAsg = this.db.assignments.find(
+          (a) =>
+            a.status !== 'Cancelled' &&
+            (a.id === cas.activeAssignmentId ||
+              a.casActivityId === cas.id ||
+              ((a.equipmentTag || '').trim().toUpperCase() === (cas.equipmentTag || '').trim().toUpperCase() &&
+                a.atpCode === cas.atpCode &&
+                (!a.projectId || !cas.projectId || a.projectId === cas.projectId)))
+        );
 
-    // 2. Ensure Single Building for KAFD (No separate buildings. only one building)
-    const kafdProjId = defaultProj ? defaultProj.id : 'prj-01';
-    const kafdBuildings = this.db.buildings.filter((b) => b.projectId === kafdProjId);
-    if (kafdBuildings.length !== 1 || kafdBuildings[0].name !== 'KAFD Building') {
-      this.db.buildings = this.db.buildings.filter((b) => b.projectId !== kafdProjId);
-      this.db.buildings.push({
-        id: 'bld-01',
-        projectId: kafdProjId,
-        name: 'KAFD Building',
-        code: 'KAFD-BLD',
-        floorCount: 45,
-      });
-
-      // Consolidate all equipment and CAS for KAFD to single building
-      this.db.equipment.filter((e) => e.projectId === kafdProjId).forEach((e, idx) => {
-        e.buildingId = 'bld-01';
-        e.location = `KAFD Building, Zone ${(idx % 4) + 1}`;
-      });
-      this.db.casActivities.filter((c) => c.projectId === kafdProjId).forEach((c) => {
-        c.buildingName = 'KAFD Building';
-      });
-      this.db.assignments.filter((a) => a.projectId === kafdProjId).forEach((a) => {
-        a.projectName = 'KAFD';
-        a.buildingId = 'bld-01';
-        a.buildingName = 'KAFD Building';
-      });
-      changed = true;
-    }
-
-    // 3. Ensure Projects for multi-project isolation (Every project has separate teams & equipment)
-    if (!this.db.projects.find((p) => p.id === 'prj-02')) {
-      this.db.projects.push({
-        id: 'prj-02',
-        name: 'Riyadh Metro Line 3 Depot',
-        code: 'RML3',
-        description: 'Critical Rail Depot & Operations Systems Testing and Commissioning',
-        client: 'Royal Commission for Riyadh City (RCRC)',
-        location: 'Western Depot Complex, Riyadh',
-        status: 'Active',
-        archived: false,
-        startDate: '2026-02-01',
-        targetCompletionDate: '2026-11-30',
-        leadCommissioningAgent: 'Amersohail',
-        createdAt: new Date().toISOString(),
-      });
-      changed = true;
-    }
-
-    if (!this.db.projects.find((p) => p.id === 'prj-03')) {
-      this.db.projects.push({
-        id: 'prj-03',
-        name: 'Red Sea Luxury Resort Island 4',
-        code: 'RSIR',
-        description: 'Ultra-Luxury Island Hospitality & Desalination Infrastructure Cx',
-        client: 'Red Sea Global',
-        location: 'Shura Island, Red Sea',
-        status: 'Active',
-        archived: false,
-        startDate: '2026-03-15',
-        targetCompletionDate: '2027-04-30',
-        leadCommissioningAgent: 'Amersohail',
-        createdAt: new Date().toISOString(),
-      });
-      changed = true;
-    }
-
-    // Ensure buildings for secondary projects
-    if (!this.db.buildings.find((b) => b.projectId === 'prj-02')) {
-      this.db.buildings.push({
-        id: 'bld-02',
-        projectId: 'prj-02',
-        name: 'Metro Depot Control Center',
-        code: 'RML3-DCC',
-        floorCount: 5,
-      });
-      changed = true;
-    }
-    if (!this.db.buildings.find((b) => b.projectId === 'prj-03')) {
-      this.db.buildings.push({
-        id: 'bld-03',
-        projectId: 'prj-03',
-        name: 'Red Sea Central Pavilion',
-        code: 'RSIR-CP',
-        floorCount: 3,
-      });
-      changed = true;
-    }
-
-    // 4. Ensure separate equipment and CAS activities for Project 2 (Riyadh Metro)
-    if (this.db.equipment.filter((e) => e.projectId === 'prj-02').length === 0) {
-      const metroEqUnits: Array<{
-        tag: string;
-        name: string;
-        discipline: DisciplineType;
-        system: string;
-        phases: ATPCode[];
-      }> = [
-        { tag: 'TR-METRO-01', name: '13.8kV/415V Traction Auxiliary Transformer', discipline: 'Electrical', system: 'High Voltage Power', phases: ['ATP-01', 'ATP-02', 'ATP-03'] },
-        { tag: 'UPS-METRO-01', name: '400kVA Signaling Critical UPS System', discipline: 'Electrical', system: 'Emergency Power', phases: ['ATP-01', 'ATP-02', 'ATP-03'] },
-        { tag: 'GEN-METRO-01', name: '1500kVA Standby Diesel Generator', discipline: 'Electrical', system: 'Emergency Power', phases: ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-05'] },
-        { tag: 'FAN-TUNNEL-01', name: 'Emergency Tunnel Jet Ventilation Fan', discipline: 'Mechanical', system: 'Smoke & Ventilation', phases: ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'] },
-        { tag: 'AHU-DEPOT-01', name: 'Depot Operations AHU Unit #1', discipline: 'Mechanical', system: 'HVAC Air Handling', phases: ['ATP-01', 'ATP-02', 'ATP-03'] },
-        { tag: 'CH-DEPOT-01', name: '450TR Air-Cooled Screw Chiller', discipline: 'Mechanical', system: 'Chilled Water Plant', phases: ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04'] },
-        { tag: 'PUMP-CHW-01', name: 'Primary Chilled Water Circulation Pump', discipline: 'Mechanical', system: 'Chilled Water Plant', phases: ['ATP-01', 'ATP-02', 'ATP-03'] },
-        { tag: 'BMS-METRO-01', name: 'Depot SCADA / BMS Automation Server', discipline: 'ICT', system: 'Building Management', phases: ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'] },
-        { tag: 'FACP-METRO-01', name: 'Main Addressable Fire Alarm Control Panel', discipline: 'ICT', system: 'Fire & Life Safety', phases: ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'] },
-        { tag: 'CCTV-METRO-01', name: 'Platform Surveillance Video Matrix Server', discipline: 'ICT', system: 'Security & Access', phases: ['ATP-01', 'ATP-02', 'ATP-03'] },
-      ];
-
-      for (const m of metroEqUnits) {
-        const eqId = `eq-metro-${m.tag.toLowerCase()}`;
-        this.db.equipment.push({
-          id: eqId,
-          projectId: 'prj-02',
-          projectName: 'Riyadh Metro Line 3 Depot',
-          buildingId: 'bld-02',
-          buildingName: 'Metro Depot Control Center',
-          equipmentTypeId: 'eq-type-metro',
-          discipline: m.discipline,
-          system: m.system,
-          tag: m.tag,
-          name: m.name,
-          serialNumber: `SN-RML3-${m.tag}`,
-          location: 'Western Depot Yard, Zone 1',
-          status: 'Planned',
-          atpPhases: m.phases,
-          createdAt: new Date().toISOString(),
-        });
-
-        for (const phase of m.phases) {
-          this.db.casActivities.push({
-            id: `cas-${this.db.casActivities.length + 1}`,
-            activityNumber: `CAS#${this.db.casActivities.length + 1}`,
-            projectId: 'prj-02',
-            equipmentId: eqId,
-            equipmentTag: m.tag,
-            equipmentName: m.name,
-            discipline: m.discipline,
-            system: m.system,
-            buildingName: 'Metro Depot Control Center',
-            atpCode: phase,
-            atpSubType: null,
-            phaseName: `${phase} Commissioning Test`,
-            description: `${phase} test for ${m.name} (${m.tag})`,
-            plannedDate: '2026-10-15',
-            plannedStartDate: '2026-10-15',
-            plannedFinishDate: '2026-10-18',
-            status: 'Planned',
-            createdAt: new Date().toISOString(),
-          });
+        if (!correspondingAsg) {
+          console.log(
+            `[DB Sanitization] Resetting orphaned CAS Activity ${cas.activityNumber || cas.id} (${cas.equipmentTag} - ${cas.atpCode}) from "${cas.status}" back to "Planned"`
+          );
+          cas.status = 'Planned';
+          cas.activeAssignmentId = undefined;
+          changed = true;
+          firestoreService.saveCASActivity(cas).catch(() => {});
         }
       }
-      changed = true;
     }
 
-    // 5. Ensure separate equipment and CAS activities for Project 3 (Red Sea Resort)
-    if (this.db.equipment.filter((e) => e.projectId === 'prj-03').length === 0) {
-      const redSeaEqUnits: Array<{
-        tag: string;
-        name: string;
-        discipline: DisciplineType;
-        system: string;
-        phases: ATPCode[];
-      }> = [
-        { tag: 'RO-DESAL-01', name: 'Seawater Reverse Osmosis Desalination Unit', discipline: 'Mechanical', system: 'Water Treatment', phases: ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04'] },
-        { tag: 'CH-RESORT-01', name: 'Magnetic Bearing Water-Cooled Chiller', discipline: 'Mechanical', system: 'Central Chiller Plant', phases: ['ATP-01', 'ATP-02', 'ATP-03'] },
-        { tag: 'AHU-VILLA-01', name: 'Presidential Water Villa DOAS Fresh Air AHU', discipline: 'Mechanical', system: 'HVAC Air Distribution', phases: ['ATP-01', 'ATP-02', 'ATP-03'] },
-        { tag: 'SWGR-RESORT-01', name: '13.8kV SF6 Gas Insulated Switchgear', discipline: 'Electrical', system: 'Primary Medium Voltage', phases: ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-05'] },
-        { tag: 'GEN-ISLAND-01', name: 'Biofuel Prime Power Generator #1', discipline: 'Electrical', system: 'Clean Microgrid', phases: ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-05'] },
-        { tag: 'VRF-SPA-01', name: 'Ayurvedic Spa Heat Recovery VRF System', discipline: 'Mechanical', system: 'Refrigerant Air Conditioning', phases: ['ATP-01', 'ATP-02', 'ATP-03'] },
-        { tag: 'BMS-RESORT-01', name: 'Smart Island Automation & Energy IoT Controller', discipline: 'ICT', system: 'Smart BMS', phases: ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'] },
-        { tag: 'SOLAR-INV-01', name: '1MW Solar Photovoltaic Central Inverter', discipline: 'Electrical', system: 'Renewable Solar', phases: ['ATP-01', 'ATP-02', 'ATP-03'] },
-      ];
+    // 2. Recompute equipment status for all equipment units strictly based on non-cancelled assignments
+    if (this.db.equipment && this.db.equipment.length > 0) {
+      for (const eq of this.db.equipment) {
+        const eqTag = (eq.tag || '').trim().toUpperCase();
+        const activeAsgs = this.db.assignments.filter(
+          (a) =>
+            (!eq.projectId || !a.projectId || a.projectId === eq.projectId) &&
+            (a.equipmentId === eq.id || (a.equipmentTag || '').trim().toUpperCase() === eqTag) &&
+            a.status !== 'Cancelled'
+        );
 
-      for (const r of redSeaEqUnits) {
-        const eqId = `eq-rsir-${r.tag.toLowerCase()}`;
-        this.db.equipment.push({
-          id: eqId,
-          projectId: 'prj-03',
-          projectName: 'Red Sea Luxury Resort Island 4',
-          buildingId: 'bld-03',
-          buildingName: 'Red Sea Central Pavilion',
-          equipmentTypeId: 'eq-type-resort',
-          discipline: r.discipline,
-          system: r.system,
-          tag: r.tag,
-          name: r.name,
-          serialNumber: `SN-RSIR-${r.tag}`,
-          location: 'Island Utility Core, Sector A',
-          status: 'Planned',
-          atpPhases: r.phases,
-          createdAt: new Date().toISOString(),
-        });
+        const phases =
+          eq.atpPhases && eq.atpPhases.length > 0
+            ? eq.atpPhases
+            : ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'];
+        eq.atpStatusMap = eq.atpStatusMap || {};
+        let passedCount = 0;
 
-        for (const phase of r.phases) {
-          this.db.casActivities.push({
-            id: `cas-${this.db.casActivities.length + 1}`,
-            activityNumber: `CAS#${this.db.casActivities.length + 1}`,
-            projectId: 'prj-03',
-            equipmentId: eqId,
-            equipmentTag: r.tag,
-            equipmentName: r.name,
-            discipline: r.discipline,
-            system: r.system,
-            buildingName: 'Red Sea Central Pavilion',
-            atpCode: phase,
-            atpSubType: null,
-            phaseName: `${phase} Commissioning Test`,
-            description: `${phase} test for ${r.name} (${r.tag})`,
-            plannedDate: '2026-11-01',
-            plannedStartDate: '2026-11-01',
-            plannedFinishDate: '2026-11-04',
-            status: 'Planned',
-            createdAt: new Date().toISOString(),
-          });
+        for (const p of phases) {
+          const asgForPhase = activeAsgs.filter((a) => a.atpCode === p);
+          const isPassed = asgForPhase.some((a) =>
+            ['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed', 'Completed'].includes(a.status)
+          );
+          const isFailed = asgForPhase.some((a) =>
+            ['Failed', 'Returned for Correction', 'Approve–Fail'].includes(a.status)
+          );
+          const isTesting = asgForPhase.some((a) =>
+            ['In Progress', 'Submitted for Review', 'Testing'].includes(a.status)
+          );
+          const isAssigned = asgForPhase.some((a) =>
+            ['Assigned', 'Accepted'].includes(a.status)
+          );
+
+          const oldStatus = eq.atpStatusMap[p];
+          if (isPassed) {
+            eq.atpStatusMap[p] = 'Passed';
+            passedCount++;
+          } else if (isFailed) {
+            eq.atpStatusMap[p] = 'Failed';
+          } else if (isTesting) {
+            eq.atpStatusMap[p] = 'Testing';
+          } else if (isAssigned) {
+            eq.atpStatusMap[p] = 'Assigned';
+          } else {
+            eq.atpStatusMap[p] = 'Planned';
+          }
+          if (oldStatus !== eq.atpStatusMap[p]) changed = true;
         }
+
+        eq.passedPhases = passedCount;
+        eq.totalPhases = phases.length;
+        eq.progressPercent = phases.length > 0 ? Math.round((passedCount / phases.length) * 100) : 0;
+
+        const oldOverall = eq.status;
+        if (Object.values(eq.atpStatusMap).includes('Failed')) {
+          eq.status = 'Failed';
+        } else if (Object.values(eq.atpStatusMap).includes('Testing')) {
+          eq.status = 'Testing';
+        } else if (passedCount > 0 && passedCount === phases.length) {
+          eq.status = 'Passed';
+        } else if (passedCount > 0) {
+          eq.status = 'Testing';
+        } else if (Object.values(eq.atpStatusMap).includes('Assigned')) {
+          eq.status = 'Assigned';
+        } else {
+          eq.status = 'Planned';
+        }
+        if (oldOverall !== eq.status) changed = true;
       }
-      changed = true;
-    }
-
-    // 6. Ensure all CAS activities have activityNumber formatted as CAS#<N>
-    this.db.casActivities.forEach((cas, idx) => {
-      if (!cas.activityNumber || !cas.activityNumber.startsWith('CAS#')) {
-        cas.activityNumber = `CAS#${idx + 1}`;
-        changed = true;
-      }
-    });
-
-    // 7. Ensure team members have project assignments for project/team isolation
-    const admin = this.db.users.find((u) => u.role === 'admin');
-    if (admin && (!admin.projectIds || admin.projectIds.length === 0)) {
-      admin.projectIds = ['prj-01', 'prj-02', 'prj-03'];
-      changed = true;
-    }
-
-    const tech1 = this.db.users.find((u) => u.id === 'usr-tech-01');
-    if (tech1) {
-      tech1.projectIds = ['prj-01'];
-      tech1.primaryProjectId = 'prj-01';
-      changed = true;
-    }
-
-    const tech2 = this.db.users.find((u) => u.id === 'usr-tech-02');
-    if (tech2) {
-      tech2.projectIds = ['prj-01'];
-      tech2.primaryProjectId = 'prj-01';
-      changed = true;
-    }
-
-    const tech3 = this.db.users.find((u) => u.id === 'usr-tech-03');
-    if (tech3) {
-      tech3.projectIds = ['prj-01'];
-      tech3.primaryProjectId = 'prj-01';
-      changed = true;
-    }
-
-    // Add dedicated technicians for Riyadh Metro and Red Sea if not present
-    if (!this.db.users.find((u) => u.id === 'usr-tech-04')) {
-      const tech4: User = {
-        id: 'usr-tech-04',
-        email: 'fahad.metro@mepcx.com',
-        username: 'fahad.metro',
-        fullName: 'Fahad Al-Shehri (Metro Rail Cx Tech)',
-        role: 'team_member',
-        discipline: 'Mechanical',
-        active: true,
-        phone: '+966 50 889 1234',
-        projectIds: ['prj-02'],
-        primaryProjectId: 'prj-02',
-        createdAt: new Date().toISOString(),
-      };
-      this.db.users.push(tech4);
-      this.db.userCredentials[tech4.id] = hashPassword('Fahad@2026');
-      changed = true;
-    }
-
-    if (!this.db.users.find((u) => u.id === 'usr-tech-04b')) {
-      const tech4b: User = {
-        id: 'usr-tech-04b',
-        email: 'tariq.metro@mepcx.com',
-        username: 'tariq.metro',
-        fullName: 'Tariq Al-Otaibi (Metro Traction & Electrical Eng)',
-        role: 'team_member',
-        discipline: 'Electrical',
-        active: true,
-        phone: '+966 54 332 7890',
-        projectIds: ['prj-02'],
-        primaryProjectId: 'prj-02',
-        createdAt: new Date().toISOString(),
-      };
-      this.db.users.push(tech4b);
-      this.db.userCredentials[tech4b.id] = hashPassword('Tariq@2026');
-      changed = true;
-    }
-
-    if (!this.db.users.find((u) => u.id === 'usr-tech-05')) {
-      const tech5: User = {
-        id: 'usr-tech-05',
-        email: 'sultan.redsea@mepcx.com',
-        username: 'sultan.redsea',
-        fullName: 'Sultan Al-Ghamdi (Red Sea Electrical Lead)',
-        role: 'team_member',
-        discipline: 'Electrical',
-        active: true,
-        phone: '+966 55 991 5678',
-        projectIds: ['prj-03'],
-        primaryProjectId: 'prj-03',
-        createdAt: new Date().toISOString(),
-      };
-      this.db.users.push(tech5);
-      this.db.userCredentials[tech5.id] = hashPassword('Sultan@2026');
-      changed = true;
-    }
-
-    if (!this.db.users.find((u) => u.id === 'usr-tech-05b')) {
-      const tech5b: User = {
-        id: 'usr-tech-05b',
-        email: 'youssef.redsea@mepcx.com',
-        username: 'youssef.redsea',
-        fullName: 'Youssef Kamel (Red Sea HVAC & Desalination Lead)',
-        role: 'team_member',
-        discipline: 'Mechanical',
-        active: true,
-        phone: '+966 56 123 4455',
-        projectIds: ['prj-03'],
-        primaryProjectId: 'prj-03',
-        createdAt: new Date().toISOString(),
-      };
-      this.db.users.push(tech5b);
-      this.db.userCredentials[tech5b.id] = hashPassword('Youssef@2026');
-      changed = true;
     }
 
     if (changed) {
       this.persist();
+      try {
+        await firestoreService.saveEquipmentChunks(this.db.equipment);
+      } catch (err) {
+        console.error('[Firestore] Error saving sanitized equipment chunks:', err);
+      }
     }
   }
 
-  public persist() {
+  public persistLocalOnly() {
     try {
       if (!fs.existsSync(DATA_DIR)) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
       }
-      const tmp = `${DB_FILE}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.db, null, 2), 'utf-8');
+
+      const dataStr = JSON.stringify(this.db, null, 2);
+      const tmp = `${DB_FILE}.tmp.${Date.now()}`;
+      fs.writeFileSync(tmp, dataStr, 'utf-8');
+
+      // Keep backup file of previously valid database before replacing
+      if (fs.existsSync(DB_FILE)) {
+        try {
+          fs.copyFileSync(DB_FILE, BACKUP_FILE);
+        } catch (copyErr) {
+          // non-fatal backup copy notice
+        }
+      }
+
       fs.renameSync(tmp, DB_FILE);
     } catch (err) {
       console.error('[DB] Persist error:', err);
     }
   }
 
+  public persist() {
+    this.persistLocalOnly();
+  }
+
   private seedInitialDatabase() {
     const now = new Date().toISOString();
 
-    // 1. Seed Administrator and Team Members
-    // Primary Administrator: Amersohail
+    // 1. Primary Administrator ONLY: Amersohail
     const adminUser: User = {
       id: 'usr-admin-01',
       email: 'amersohail@mepcx.com',
@@ -591,235 +510,92 @@ class DatabaseService {
       discipline: 'All',
       active: true,
       phone: '+971 50 123 4567',
+      projectIds: [],
+      primaryProjectId: '',
       createdAt: now,
     };
 
-    const tech1: User = {
-      id: 'usr-tech-01',
-      email: 'rashid.cx@mepcx.com',
-      username: 'rashid.cx',
-      fullName: 'Rashid Al-Mansoor (Mechanical Cx Lead)',
-      role: 'team_member',
-      discipline: 'Mechanical',
-      active: true,
-      phone: '+971 52 234 5678',
-      createdAt: now,
-    };
-
-    const tech2: User = {
-      id: 'usr-tech-02',
-      email: 'tariq.elec@mepcx.com',
-      username: 'tariq.elec',
-      fullName: 'Tariq Mahmoud (Electrical Testing Eng.)',
-      role: 'team_member',
-      discipline: 'Electrical',
-      active: true,
-      phone: '+971 55 345 6789',
-      createdAt: now,
-    };
-
-    const tech3: User = {
-      id: 'usr-tech-03',
-      email: 'david.ict@mepcx.com',
-      username: 'david.ict',
-      fullName: 'David Chen (ICT & Systems Specialist)',
-      role: 'team_member',
-      discipline: 'ICT',
-      active: true,
-      phone: '+971 54 456 7890',
-      createdAt: now,
-    };
-
-    this.db.users = [adminUser, tech1, tech2, tech3];
+    this.db.users = [adminUser];
     this.db.userCredentials[adminUser.id] = hashPassword('Amersohail@2026');
-    this.db.userCredentials[tech1.id] = hashPassword('Rashid@2026');
-    this.db.userCredentials[tech2.id] = hashPassword('Tariq@2026');
-    this.db.userCredentials[tech3.id] = hashPassword('David@2026');
 
-    // 2. Seed Project
-    const project: Project = {
-      id: 'prj-01',
-      name: 'KAFD',
-      code: 'KAFD',
-      description: 'King Abdullah Financial District (KAFD) MEP Testing & Commissioning',
-      client: 'KAFD Development & Management Company',
-      location: 'King Abdullah Financial District, Riyadh',
-      status: 'Active',
-      archived: false,
-      startDate: '2026-01-10',
-      targetCompletionDate: '2026-12-30',
-      leadCommissioningAgent: 'Amersohail',
+    // 2. Clean Zero Slate: No projects, buildings, equipment, activities, or assignments
+    this.db.projects = [];
+    this.db.buildings = [];
+    this.db.equipment = [];
+    this.db.casActivities = [];
+    this.db.assignments = [];
+    this.db.executions = [];
+    this.db.approvals = [];
+    this.db.notifications = [];
+    this.db.auditLog = [];
+    this.db.isCleanZero = true;
+
+    // 3. Seed standard commissioning checklists templates so checklists are ready when tasks are assigned
+    this.seedStandardChecklists();
+  }
+
+  /**
+   * Complete clean wipe of all projects, teams, ATP stages, equipment, and CAS data.
+   * Everything is zeroed out, retaining only the primary administrator credentials.
+   */
+  public async wipeEverythingToCleanZero(adminUser?: User): Promise<{ success: boolean; message: string }> {
+    console.log('[DB] Performing complete system wipe to clean zero state...');
+    const now = new Date().toISOString();
+
+    const admin: User = this.db.users.find((u) => u.role === 'admin') || {
+      id: 'usr-admin-01',
+      email: 'amersohail@mepcx.com',
+      username: 'amersohail',
+      fullName: 'Amersohail (Commissioning Manager)',
+      role: 'admin',
+      discipline: 'All',
+      active: true,
+      phone: '+971 50 123 4567',
+      projectIds: [],
+      primaryProjectId: '',
       createdAt: now,
     };
-    this.db.projects = [project];
+    admin.projectIds = [];
+    admin.primaryProjectId = '';
 
-    // 3. Single Building (No separate buildings. only one building)
-    const buildings: BuildingArea[] = [
-      { id: 'bld-01', projectId: project.id, name: 'KAFD Building', code: 'KAFD-BLD', floorCount: 45 },
-    ];
-    this.db.buildings = buildings;
+    const adminHash = this.db.userCredentials[admin.id] || hashPassword('Amersohail@2026');
 
-    // 4. Seed 70 Equipment Types & 844 Units
-    const allUnits: EquipmentItem[] = [];
-    const allCAS: CASActivity[] = [];
+    this.db.users = [admin];
+    this.db.userCredentials = { [admin.id]: adminHash };
+    this.db.projects = [];
+    this.db.buildings = [];
+    this.db.equipment = [];
+    this.db.casActivities = [];
+    this.db.assignments = [];
+    this.db.executions = [];
+    this.db.approvals = [];
+    this.db.notifications = [];
+    this.db.auditLog = [];
+    this.db.activeSessions = {};
+    this.activeSessions.clear();
+    this.db.isCleanZero = true;
 
-    let totalCreatedUnits = 0;
-
-    for (const eqType of MEP_EQUIPMENT_LEGEND) {
-      const qty = eqType.defaultQuantity;
-
-      for (let i = 1; i <= qty; i++) {
-        totalCreatedUnits++;
-        const padLen = qty >= 100 ? 3 : qty >= 10 ? 3 : 3;
-        const numStr = String(i).padStart(padLen, '0');
-        const tag = `${eqType.codePrefix}-${numStr}`;
-
-        // Only one building: KAFD Building
-        const bld = buildings[0];
-
-        const unitId = `eq-unit-${totalCreatedUnits}`;
-        const unit: EquipmentItem = {
-          id: unitId,
-          projectId: project.id,
-          buildingId: bld.id,
-          equipmentTypeId: eqType.id,
-          tag,
-          name: `${eqType.name} #${numStr}`,
-          serialNumber: `SN-2026-${eqType.codePrefix}-${numStr}`,
-          discipline: eqType.discipline,
-          system: eqType.system,
-          location: `KAFD Building, Zone ${((i % 4) + 1)}`,
-          status: 'Planned',
-          createdAt: now,
-        };
-        allUnits.push(unit);
-
-        // Generate planned CAS activities according to legend test phases
-        // IAT - ATP-01
-        // Pre-Cx - ATP-02
-        // Cx / TAB - ATP-03 (split into Cx and TAB if "Cx, TAB")
-        // Interface - ATP-04
-        // Cause & Effect / IST - ATP-05
-        for (const phase of eqType.phases) {
-          if (phase === 'Cx, TAB') {
-            // Produces TWO ATP-03 activities: one Cx, one TAB
-            allCAS.push({
-              id: `cas-${allCAS.length + 1}`,
-              projectId: project.id,
-              equipmentId: unit.id,
-              equipmentTag: unit.tag,
-              equipmentName: unit.name,
-              discipline: unit.discipline,
-              system: unit.system,
-              buildingName: bld.name,
-              atpCode: 'ATP-03',
-              atpSubType: 'Cx',
-              phaseName: 'Functional Testing (Cx)',
-              plannedDate: '2026-10-15',
-              status: 'Planned',
-              createdAt: now,
-            });
-
-            allCAS.push({
-              id: `cas-${allCAS.length + 1}`,
-              projectId: project.id,
-              equipmentId: unit.id,
-              equipmentTag: unit.tag,
-              equipmentName: unit.name,
-              discipline: unit.discipline,
-              system: unit.system,
-              buildingName: bld.name,
-              atpCode: 'ATP-03',
-              atpSubType: 'TAB',
-              phaseName: 'Testing, Adjusting & Balancing (TAB)',
-              plannedDate: '2026-10-20',
-              status: 'Planned',
-              createdAt: now,
-            });
-          } else if (phase === 'IAT') {
-            allCAS.push({
-              id: `cas-${allCAS.length + 1}`,
-              projectId: project.id,
-              equipmentId: unit.id,
-              equipmentTag: unit.tag,
-              equipmentName: unit.name,
-              discipline: unit.discipline,
-              system: unit.system,
-              buildingName: bld.name,
-              atpCode: 'ATP-01',
-              atpSubType: null,
-              phaseName: 'Installation Acceptance Test (IAT)',
-              plannedDate: '2026-08-15',
-              status: 'Planned',
-              createdAt: now,
-            });
-          } else if (phase === 'Pre-Cx') {
-            allCAS.push({
-              id: `cas-${allCAS.length + 1}`,
-              projectId: project.id,
-              equipmentId: unit.id,
-              equipmentTag: unit.tag,
-              equipmentName: unit.name,
-              discipline: unit.discipline,
-              system: unit.system,
-              buildingName: bld.name,
-              atpCode: 'ATP-02',
-              atpSubType: null,
-              phaseName: 'Pre-Commissioning Static & Energization (Pre-Cx)',
-              plannedDate: '2026-09-01',
-              status: 'Planned',
-              createdAt: now,
-            });
-          } else if (phase === 'Interface') {
-            allCAS.push({
-              id: `cas-${allCAS.length + 1}`,
-              projectId: project.id,
-              equipmentId: unit.id,
-              equipmentTag: unit.tag,
-              equipmentName: unit.name,
-              discipline: unit.discipline,
-              system: unit.system,
-              buildingName: bld.name,
-              atpCode: 'ATP-04',
-              atpSubType: null,
-              phaseName: 'Inter-System Interface Integration (ATP-04)',
-              plannedDate: '2026-11-05',
-              status: 'Planned',
-              createdAt: now,
-            });
-          } else if (phase === 'Cause & Effect / IST') {
-            allCAS.push({
-              id: `cas-${allCAS.length + 1}`,
-              projectId: project.id,
-              equipmentId: unit.id,
-              equipmentTag: unit.tag,
-              equipmentName: unit.name,
-              discipline: unit.discipline,
-              system: unit.system,
-              buildingName: bld.name,
-              atpCode: 'ATP-05',
-              atpSubType: null,
-              phaseName: 'Integrated Systems Testing & Cause & Effect Matrix (IST)',
-              plannedDate: '2026-11-25',
-              status: 'Planned',
-              createdAt: now,
-            });
-          }
-        }
-      }
+    // Seed standard checklists templates if empty
+    if (!this.db.checklists || this.db.checklists.length === 0) {
+      this.seedStandardChecklists();
     }
 
-    this.db.equipment = allUnits;
-    this.db.casActivities = allCAS;
+    this.persistLocalOnly();
 
-    console.log(`[DB] Created ${allUnits.length} equipment units (844 expected).`);
-    console.log(`[DB] Created ${allCAS.length} planned CAS activities (~4,200 expected).`);
+    // Wipe Cloud Firestore to clean zero state
+    try {
+      await firestoreService.wipeAllDataToZero(admin, adminHash);
+    } catch (fsErr) {
+      console.error('[DB] Error wiping Cloud Firestore:', fsErr);
+    }
 
-    // 5. Seed Digital Checklists for each ATP
-    this.seedStandardChecklists();
+    realtimeHub.broadcast('system:sync', {
+      type: 'clean_wipe',
+      message: 'All projects, teams, equipment, and CAS data have been wiped to clean zero.',
+    });
 
-    // 6. Seed Sample Initial Active Assignments and Submissions for Immediate Realistic Preview
-    this.seedSampleOperationalData(adminUser, tech1, tech2, tech3);
+    console.log('[DB] System successfully reset to clean zero.');
+    return { success: true, message: 'All projects, teams, and CAS sheets have been wiped to clean zero.' };
   }
 
   private seedStandardChecklists() {
@@ -1121,400 +897,23 @@ class DatabaseService {
     ];
 
     this.db.checklists = checklists;
-  }
-
-  private seedSampleOperationalData(admin: User, tech1: User, tech2: User, tech3: User) {
-    const now = new Date();
-    const todayStr = now.toISOString().split('T')[0];
-
-    // Seed 10 realistic assignments with various statuses
-    // 1. Approved Pass (AHU-001, ATP-01)
-    const cas1 = this.db.casActivities.find((c) => c.equipmentTag === 'AHU-001' && c.atpCode === 'ATP-01');
-    const eq1 = this.db.equipment.find((e) => e.tag === 'AHU-001');
-
-    if (cas1 && eq1) {
-      const asg1: TaskAssignment = {
-        id: 'asg-101',
-        projectId: 'prj-01',
-        projectName: 'Burj Al-Noor Commercial Tower & Central Plant',
-        buildingId: eq1.buildingId,
-        buildingName: 'Central Utility Plant (CUP)',
-        discipline: eq1.discipline,
-        system: eq1.system,
-        equipmentId: eq1.id,
-        equipmentTag: eq1.tag,
-        equipmentName: eq1.name,
-        casActivityId: cas1.id,
-        atpCode: 'ATP-01',
-        atpSubType: null,
-        checklistId: 'chk-atp-01',
-        checklistTitle: 'ATP-01 Installation Acceptance Verification Checklist',
-        assignedToUserId: tech1.id,
-        assignedToName: tech1.fullName,
-        assignedByUserId: admin.id,
-        scheduledDate: todayStr,
-        scheduledTime: '08:30',
-        durationMinutes: 120,
-        priority: 'High',
-        instructions: 'Carry out pre-installation alignment and verify spring isolator deflections against seismic specs.',
-        status: 'Completed–Pass',
-        active: false,
-        createdAt: new Date(Date.now() - 86400000 * 2).toISOString(),
-        updatedAt: new Date(Date.now() - 86400000).toISOString(),
-      };
-      this.db.assignments.push(asg1);
-      cas1.status = 'Approved Pass';
-      cas1.activeAssignmentId = asg1.id;
-      eq1.status = 'Passed';
-
-      const exec1: TestExecution = {
-        id: 'exec-101',
-        assignmentId: asg1.id,
-        equipmentId: eq1.id,
-        equipmentTag: eq1.tag,
-        userId: tech1.id,
-        userName: tech1.fullName,
-        startedAt: new Date(Date.now() - 86400000 * 2 + 3600000).toISOString(),
-        completedAt: new Date(Date.now() - 86400000 * 2 + 7200000).toISOString(),
-        status: 'Approved',
-        checklistResponses: [
-          { itemId: 'it-01-1', result: 'Pass', remarks: 'Vibration isolators torqued to 85 Nm per drawing M-501' },
-          { itemId: 'it-01-2', result: 'Pass', remarks: 'Duct flex connectors tested with smoke pencil, zero leakage' },
-          { itemId: 'it-01-3', result: 'Pass', measuredValue: 0.12, remarks: 'Ground bonding resistance measured at 0.12 ohms' },
-          { itemId: 'it-01-4', result: 'Pass', remarks: 'Stainless tag riveted on casing door' },
-        ],
-        measurementsSummary: 'Earth resistance: 0.12 Ω (Limit: <= 0.5 Ω). Deflection: 25mm.',
-        generalRemarks: 'Unit physical installation complies with engineering submittal rev 3.',
-        proposedResult: 'Pass',
-        photos: [
-          {
-            id: 'ph-1',
-            name: 'AHU-01_Mounting_Base.jpg',
-            url: 'https://images.unsplash.com/photo-1581092160607-ee22621dd758?auto=format&fit=crop&w=600&q=80',
-            type: 'image/jpeg',
-            sizeBytes: 1024000,
-            caption: 'Inertia base and seismic spring isolators inspected',
-            uploadedAt: new Date().toISOString(),
-          },
-          {
-            id: 'ph-2',
-            name: 'AHU-01_Grounding_Bond.jpg',
-            url: 'https://images.unsplash.com/photo-1581092335397-9583fe92d232?auto=format&fit=crop&w=600&q=80',
-            type: 'image/jpeg',
-            sizeBytes: 945000,
-            caption: 'Ground braid bonding connection to main loop',
-            uploadedAt: new Date().toISOString(),
-          },
-          {
-            id: 'ph-3',
-            name: 'AHU-01_Nameplate_Tagged.jpg',
-            url: 'https://images.unsplash.com/photo-1581092580497-e0d23cbdf1dc?auto=format&fit=crop&w=600&q=80',
-            type: 'image/jpeg',
-            sizeBytes: 1120000,
-            caption: 'Engraved tag verified against CAS register',
-            uploadedAt: new Date().toISOString(),
-          },
-        ],
-        documents: [],
-        submittedAt: new Date(Date.now() - 86400000 * 2 + 7500000).toISOString(),
-      };
-      this.db.executions.push(exec1);
-
-      const app1: AdminApproval = {
-        id: 'app-101',
-        executionId: exec1.id,
-        assignmentId: asg1.id,
-        equipmentId: eq1.id,
-        adminUserId: admin.id,
-        adminName: admin.fullName,
-        decision: 'Approve–Pass',
-        remarks: 'Excellent evidence submission. Installation acceptance endorsed.',
-        approvedAt: new Date(Date.now() - 86400000).toISOString(),
-      };
-      this.db.approvals.push(app1);
+    for (const c of checklists) {
+      firestoreService.saveChecklist(c).catch((err) => console.error('[Firestore] Error saving seeded checklist:', err));
     }
-
-    // 2. Submitted for Review (AHU-001, ATP-03 Cx)
-    const cas2 = this.db.casActivities.find((c) => c.equipmentTag === 'AHU-001' && c.atpCode === 'ATP-03' && c.atpSubType === 'Cx');
-    if (cas2 && eq1) {
-      const asg2: TaskAssignment = {
-        id: 'asg-102',
-        projectId: 'prj-01',
-        projectName: 'Burj Al-Noor Commercial Tower & Central Plant',
-        buildingId: eq1.buildingId,
-        buildingName: 'Central Utility Plant (CUP)',
-        discipline: eq1.discipline,
-        system: eq1.system,
-        equipmentId: eq1.id,
-        equipmentTag: eq1.tag,
-        equipmentName: eq1.name,
-        casActivityId: cas2.id,
-        atpCode: 'ATP-03',
-        atpSubType: 'Cx',
-        checklistId: 'chk-atp-03-cx',
-        checklistTitle: 'ATP-03 Commissioning Functional Performance Test (Cx)',
-        assignedToUserId: tech1.id,
-        assignedToName: tech1.fullName,
-        assignedByUserId: admin.id,
-        scheduledDate: todayStr,
-        scheduledTime: '10:00',
-        durationMinutes: 180,
-        priority: 'Critical',
-        instructions: 'Test full load cooling coil temperature delta and record thermal images.',
-        status: 'Submitted for Review',
-        active: true,
-        createdAt: new Date(Date.now() - 3600000 * 5).toISOString(),
-        updatedAt: new Date(Date.now() - 3600000 * 1).toISOString(),
-      };
-      this.db.assignments.push(asg2);
-      cas2.status = 'Submitted';
-      cas2.activeAssignmentId = asg2.id;
-      eq1.status = 'Testing';
-
-      const exec2: TestExecution = {
-        id: 'exec-102',
-        assignmentId: asg2.id,
-        equipmentId: eq1.id,
-        equipmentTag: eq1.tag,
-        userId: tech1.id,
-        userName: tech1.fullName,
-        startedAt: new Date(Date.now() - 3600000 * 4).toISOString(),
-        completedAt: new Date(Date.now() - 3600000 * 1).toISOString(),
-        status: 'Submitted',
-        checklistResponses: [
-          { itemId: 'it-03-cx-1', result: 'Pass', measuredValue: 28.5, remarks: 'Rated FLA: 32A. Measured: 28.5A steady' },
-          { itemId: 'it-03-cx-2', result: 'Pass', measuredValue: 6.2, remarks: 'Inlet 6.1°C, Outlet 12.3°C, Delta = 6.2°C' },
-          { itemId: 'it-03-cx-3', result: 'Pass', measuredValue: 1.8, remarks: 'Triaxial RMS 1.8 mm/s well below 2.8 threshold' },
-          { itemId: 'it-03-cx-4', result: 'Pass', remarks: 'Modulation tested across 0, 25, 50, 75, 100%' },
-        ],
-        measurementsSummary: 'Current: 28.5A, Delta-T: 6.2°C, RMS Vibration: 1.8 mm/s',
-        generalRemarks: 'Unit operated smoothly throughout the 4-hour performance run. Proposing Pass.',
-        proposedResult: 'Pass',
-        photos: [
-          {
-            id: 'ph-201',
-            name: 'AHU-01_Current_Clamp.jpg',
-            url: 'https://images.unsplash.com/photo-1581092160607-ee22621dd758?auto=format&fit=crop&w=600&q=80',
-            type: 'image/jpeg',
-            sizeBytes: 850000,
-            caption: 'Fluke clamp meter showing 28.5A on Phase L1',
-            uploadedAt: new Date().toISOString(),
-          },
-          {
-            id: 'ph-202',
-            name: 'AHU-01_Temperature_Probes.jpg',
-            url: 'https://images.unsplash.com/photo-1581092335397-9583fe92d232?auto=format&fit=crop&w=600&q=80',
-            type: 'image/jpeg',
-            sizeBytes: 920000,
-            caption: 'Chilled water supply and return well sensors test',
-            uploadedAt: new Date().toISOString(),
-          },
-          {
-            id: 'ph-203',
-            name: 'AHU-01_Vibration_Probe.jpg',
-            url: 'https://images.unsplash.com/photo-1581092580497-e0d23cbdf1dc?auto=format&fit=crop&w=600&q=80',
-            type: 'image/jpeg',
-            sizeBytes: 1040000,
-            caption: 'Accelerometer attached to fan drive end bearing housing',
-            uploadedAt: new Date().toISOString(),
-          },
-        ],
-        documents: [],
-        submittedAt: new Date(Date.now() - 3600000 * 1).toISOString(),
-      };
-      this.db.executions.push(exec2);
-    }
-
-    // 3. In Progress assignment (MDB-001, ATP-02 Pre-Cx)
-    const eqElec = this.db.equipment.find((e) => e.tag === 'MDB-001');
-    const casElec = this.db.casActivities.find((c) => c.equipmentTag === 'MDB-001' && c.atpCode === 'ATP-02');
-    if (eqElec && casElec) {
-      const asg3: TaskAssignment = {
-        id: 'asg-103',
-        projectId: 'prj-01',
-        projectName: 'Burj Al-Noor Commercial Tower & Central Plant',
-        buildingId: eqElec.buildingId,
-        buildingName: 'Central Utility Plant (CUP)',
-        discipline: eqElec.discipline,
-        system: eqElec.system,
-        equipmentId: eqElec.id,
-        equipmentTag: eqElec.tag,
-        equipmentName: eqElec.name,
-        casActivityId: casElec.id,
-        atpCode: 'ATP-02',
-        atpSubType: null,
-        checklistId: 'chk-atp-02',
-        checklistTitle: 'ATP-02 Pre-Commissioning Static Checks & Energization',
-        assignedToUserId: tech2.id,
-        assignedToName: tech2.fullName,
-        assignedByUserId: admin.id,
-        scheduledDate: todayStr,
-        scheduledTime: '13:00',
-        durationMinutes: 120,
-        priority: 'Critical',
-        instructions: 'Ensure 1000V megger insulation test on all main incoming ACB busbars before racking in.',
-        status: 'In Progress',
-        active: true,
-        createdAt: new Date(Date.now() - 3600000 * 3).toISOString(),
-        updatedAt: new Date(Date.now() - 3600000 * 2).toISOString(),
-      };
-      this.db.assignments.push(asg3);
-      casElec.status = 'In Progress';
-      casElec.activeAssignmentId = asg3.id;
-      eqElec.status = 'Testing';
-    }
-
-    // 4. Assigned task for ICT (MFACP-001, ATP-04 Interface)
-    const eqIct = this.db.equipment.find((e) => e.tag === 'MFACP-001');
-    const casIct = this.db.casActivities.find((c) => c.equipmentTag === 'MFACP-001' && c.atpCode === 'ATP-04');
-    if (eqIct && casIct) {
-      const asg4: TaskAssignment = {
-        id: 'asg-104',
-        projectId: 'prj-01',
-        projectName: 'Burj Al-Noor Commercial Tower & Central Plant',
-        buildingId: eqIct.buildingId,
-        buildingName: 'Tower Core (Fl 01-45)',
-        discipline: eqIct.discipline,
-        system: eqIct.system,
-        equipmentId: eqIct.id,
-        equipmentTag: eqIct.tag,
-        equipmentName: eqIct.name,
-        casActivityId: casIct.id,
-        atpCode: 'ATP-04',
-        atpSubType: null,
-        checklistId: 'chk-atp-04',
-        checklistTitle: 'ATP-04 Sub-System Interface Verification',
-        assignedToUserId: tech3.id,
-        assignedToName: tech3.fullName,
-        assignedByUserId: admin.id,
-        scheduledDate: todayStr,
-        scheduledTime: '15:30',
-        durationMinutes: 90,
-        priority: 'High',
-        instructions: 'Coordinate with HVAC team to verify AHU shutdown signal on simulated smoke alarm.',
-        status: 'Assigned',
-        active: true,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      this.db.assignments.push(asg4);
-      casIct.status = 'Assigned';
-      casIct.activeAssignmentId = asg4.id;
-    }
-
-    // 5. Seed an Approved Fail with Retest Required (FCU-001, ATP-03 Cx)
-    const eqFail = this.db.equipment.find((e) => e.tag === 'FCU-001');
-    const casFail = this.db.casActivities.find((c) => c.equipmentTag === 'FCU-001' && c.atpCode === 'ATP-03' && c.atpSubType === 'Cx');
-    if (eqFail && casFail) {
-      const asgFail: TaskAssignment = {
-        id: 'asg-105',
-        projectId: 'prj-01',
-        projectName: 'Burj Al-Noor Commercial Tower & Central Plant',
-        buildingId: eqFail.buildingId,
-        buildingName: 'Tower Core (Fl 01-45)',
-        discipline: eqFail.discipline,
-        system: eqFail.system,
-        equipmentId: eqFail.id,
-        equipmentTag: eqFail.tag,
-        equipmentName: eqFail.name,
-        casActivityId: casFail.id,
-        atpCode: 'ATP-03',
-        atpSubType: 'Cx',
-        checklistId: 'chk-atp-03-cx',
-        checklistTitle: 'ATP-03 Commissioning Functional Performance Test (Cx)',
-        assignedToUserId: tech1.id,
-        assignedToName: tech1.fullName,
-        assignedByUserId: admin.id,
-        scheduledDate: '2026-09-18',
-        scheduledTime: '11:00',
-        durationMinutes: 60,
-        priority: 'Medium',
-        instructions: 'Verify temperature pull-down and modulating valve response.',
-        status: 'Retest Required',
-        active: false,
-        createdAt: new Date(Date.now() - 86400000 * 3).toISOString(),
-        updatedAt: new Date(Date.now() - 86400000 * 2).toISOString(),
-      };
-      this.db.assignments.push(asgFail);
-      casFail.status = 'Approved Fail';
-      eqFail.status = 'Failed';
-
-      const appFail: AdminApproval = {
-        id: 'app-105',
-        executionId: 'exec-105-mock',
-        assignmentId: asgFail.id,
-        equipmentId: eqFail.id,
-        adminUserId: admin.id,
-        adminName: admin.fullName,
-        decision: 'Approve–Fail',
-        remarks: 'Cooling coil delta-T only 2.1°C due to stuck Belimo 2-way valve actuator.',
-        failureReason: 'Actuator 24VAC control signal disconnected at terminal block; valve stuck at 15% open.',
-        correctiveAction: 'Contractor to replace actuator harness, re-seat valve stem, and schedule retest.',
-        approvedAt: new Date(Date.now() - 86400000 * 2).toISOString(),
-      };
-      this.db.approvals.push(appFail);
-    }
-
-    // Seed Initial Notifications
-    this.db.notifications.push(
-      {
-        id: 'nt-01',
-        userId: admin.id,
-        title: 'Test Submitted for Review',
-        message: 'Rashid Al-Mansoor submitted ATP-03 Cx results for AHU-001 with 3 site photos.',
-        type: 'submission',
-        link: '/review',
-        read: false,
-        createdAt: new Date(Date.now() - 3600000).toISOString(),
-      },
-      {
-        id: 'nt-02',
-        userId: tech3.id,
-        title: 'New Task Assignment: MFACP-001',
-        message: 'Amersohail assigned you ATP-04 Interface test for MFACP-001.',
-        type: 'assignment',
-        link: '/tasks',
-        read: false,
-        createdAt: new Date().toISOString(),
-      }
-    );
-
-    // Seed Audit Log
-    this.db.auditLog.push(
-      {
-        id: 'aud-01',
-        userId: admin.id,
-        username: admin.username,
-        role: admin.role,
-        action: 'PROJECT_SEEDED',
-        entityType: 'Project',
-        entityId: 'prj-01',
-        details: 'Initialized Burj Al-Noor Commercial Tower with 844 equipment units and ~4,200 CAS planned activities.',
-        timestamp: new Date(Date.now() - 86400000 * 5).toISOString(),
-      },
-      {
-        id: 'aud-02',
-        userId: admin.id,
-        username: admin.username,
-        role: admin.role,
-        action: 'APPROVAL_DECIDED',
-        entityType: 'AdminApproval',
-        entityId: 'app-101',
-        details: 'Approved Pass for AHU-001 ATP-01 Installation Acceptance Test.',
-        timestamp: new Date(Date.now() - 86400000).toISOString(),
-      }
-    );
   }
 
   // ==========================================
+  // Session & Authentication  // ==========================================
   // Session & Authentication
   // ==========================================
   public createSession(userId: string): string {
     const token = Math.random().toString(36).substring(2) + Date.now().toString(36) + Math.random().toString(36).substring(2);
     if (!this.db.activeSessions) this.db.activeSessions = {};
-    this.db.activeSessions[token] = { userId, createdAt: Date.now() };
-    this.activeSessions.set(token, { userId, createdAt: Date.now() });
+    const session = { userId, createdAt: Date.now() };
+    this.db.activeSessions[token] = session;
+    this.activeSessions.set(token, session);
     this.persist();
+    firestoreService.saveSession(token, session).catch((err) => console.warn('[Firestore] Error saving session:', err));
     return token;
   }
 
@@ -1535,6 +934,7 @@ class DatabaseService {
     if (this.db.activeSessions && this.db.activeSessions[token]) {
       delete this.db.activeSessions[token];
       this.persist();
+      firestoreService.deleteSession(token).catch((err) => console.warn('[Firestore] Error deleting session:', err));
     }
   }
 
@@ -1576,6 +976,7 @@ class DatabaseService {
       role?: UserRole;
       projectIds?: string[];
       primaryProjectId?: string;
+      theme?: ThemeName;
     }
   ): User {
     // Check duplicate email or username
@@ -1604,14 +1005,40 @@ class DatabaseService {
       active: true,
       projectIds: assignedProjects,
       primaryProjectId: data.primaryProjectId || assignedProjects[0],
+      theme: data.theme || 'slate',
       createdAt: now,
     };
 
     this.db.users.push(newUser);
     this.db.userCredentials[newUser.id] = hashPassword(data.password);
 
+    if (!this.db.userSettings) this.db.userSettings = {};
+    this.db.userSettings[newUser.id] = {
+      userId: newUser.id,
+      theme: newUser.theme || 'slate',
+      compactMode: false,
+      defaultProjectId: newUser.primaryProjectId || 'prj-01',
+      defaultPriority: 'High',
+      defaultDiscipline: newUser.discipline || 'All',
+      autoRefreshSeconds: 30,
+      tablePageSize: 25,
+      notificationsEmail: true,
+      notificationsTaskAssigned: true,
+      notificationsReviewReady: true,
+      notificationsOverdueAlerts: true,
+      dateFormat: 'YYYY-MM-DD',
+      timeZone: 'Asia/Riyadh (UTC+3)',
+      signoffTitle: `${newUser.discipline || 'MEP'} Commissioning Specialist`,
+      customNotes: '',
+      updatedAt: now,
+    };
+
     this.logAudit(adminUser, 'CREATE_USER', 'User', newUser.id, `Created team member @${newUser.username} (${newUser.fullName})`);
     this.persist();
+    firestoreService.saveUser(newUser).catch((err) => console.error('[Firestore] Error saving user:', err));
+    firestoreService.saveCredential(newUser.id, this.db.userCredentials[newUser.id]).catch((err) => console.error('[Firestore] Error saving credential:', err));
+    firestoreService.saveUserSettings(newUser.id, this.db.userSettings[newUser.id]).catch((err) => console.error('[Firestore] Error saving new user settings:', err));
+    realtimeHub.broadcast('user:created', { user: newUser });
     return newUser;
   }
 
@@ -1621,6 +1048,8 @@ class DatabaseService {
     user.active = active;
     this.logAudit(adminUser, 'UPDATE_USER_STATUS', 'User', user.id, `Set status to ${active ? 'Active' : 'Inactive'}`);
     this.persist();
+    firestoreService.saveUser(user).catch((err) => console.error('[Firestore] Error updating user status:', err));
+    realtimeHub.broadcast('user:updated', { user });
     return user;
   }
 
@@ -1636,6 +1065,7 @@ class DatabaseService {
       role?: UserRole;
       projectIds?: string[];
       primaryProjectId?: string;
+      theme?: ThemeName;
     }
   ): User {
     const user = this.db.users.find((u) => u.id === userId);
@@ -1667,9 +1097,21 @@ class DatabaseService {
     if (data.role !== undefined) user.role = data.role;
     if (data.projectIds !== undefined) user.projectIds = data.projectIds;
     if (data.primaryProjectId !== undefined) user.primaryProjectId = data.primaryProjectId;
+    if (data.theme !== undefined) {
+      user.theme = data.theme;
+      if (!this.db.userSettings) this.db.userSettings = {};
+      if (!this.db.userSettings[userId]) {
+        this.getUserSettings(userId);
+      }
+      this.db.userSettings[userId].theme = data.theme;
+      this.db.userSettings[userId].updatedAt = new Date().toISOString();
+      firestoreService.saveUserSettings(userId, this.db.userSettings[userId]).catch((err) => console.error('[Firestore] Error saving user settings for theme:', err));
+    }
 
     this.logAudit(adminUser, 'UPDATE_USER', 'User', user.id, `Updated team member profile @${user.username} (${user.fullName})`);
     this.persist();
+    firestoreService.saveUser(user).catch((err) => console.error('[Firestore] Error updating user profile:', err));
+    realtimeHub.broadcast('user:updated', { user });
     return user;
   }
 
@@ -1692,6 +1134,9 @@ class DatabaseService {
 
     this.logAudit(adminUser, 'DELETE_USER', 'User', userId, `Removed team member @${user.username} (${user.fullName})`);
     this.persist();
+    firestoreService.deleteUser(userId).catch((err) => console.error('[Firestore] Error deleting user:', err));
+    firestoreService.deleteCredential(userId).catch((err) => console.error('[Firestore] Error deleting credential:', err));
+    realtimeHub.broadcast('user:deleted', { userId });
     return true;
   }
 
@@ -1701,17 +1146,16 @@ class DatabaseService {
     this.db.userCredentials[user.id] = hashPassword(newPassword);
     this.logAudit(adminUser, 'RESET_PASSWORD', 'User', user.id, `Reset password for @${user.username}`);
     this.persist();
+    firestoreService.saveCredential(user.id, this.db.userCredentials[user.id]).catch((err) => console.error('[Firestore] Error resetting password in Firestore:', err));
     return true;
   }
 
   public getUsers(projectId?: string): User[] {
-    if (!projectId || projectId === 'All') {
-      return this.db.users;
-    }
+    const targetProj = projectId && projectId !== 'All' ? projectId : (this.db.projects[0]?.id || 'prj-01');
     return this.db.users.filter((u) => {
       if (u.role === 'admin') return true;
-      if (u.primaryProjectId === projectId) return true;
-      if (u.projectIds && u.projectIds.includes(projectId)) return true;
+      if (u.primaryProjectId === targetProj) return true;
+      if (u.projectIds && u.projectIds.includes(targetProj)) return true;
       return false;
     });
   }
@@ -1721,13 +1165,9 @@ class DatabaseService {
   // ==========================================
   public getDashboardMetrics(projectId?: string): DashboardMetrics {
     const totalProjects = this.db.projects.filter((p) => !p.archived).length;
-    let casList = this.db.casActivities;
-    let asgList = this.db.assignments;
-
-    if (projectId) {
-      casList = casList.filter((c) => c.projectId === projectId);
-      asgList = asgList.filter((a) => a.projectId === projectId);
-    }
+    const targetProj = projectId && projectId !== 'All' ? projectId : (this.db.projects[0]?.id || 'prj-01');
+    let casList = this.db.casActivities.filter((c) => c.projectId === targetProj);
+    let asgList = this.db.assignments.filter((a) => a.projectId === targetProj);
 
     const totalPlannedActivities = casList.length;
 
@@ -1956,6 +1396,7 @@ class DatabaseService {
       this.db.checklists.push(customChk);
       chk = customChk;
       this.logAudit(user, 'CREATE_CHECKLIST', 'Checklist', customChk.id, `Created custom checklist "${customChk.title}" attached to task`);
+      firestoreService.saveChecklist(customChk).catch((err) => console.error('[Firestore] Error saving custom checklist:', err));
       realtimeHub.broadcast('checklist:created', { checklist: customChk });
     } else if (!chk && data.checklistId) {
       chk = this.db.checklists.find((c) => c.id === data.checklistId);
@@ -2011,10 +1452,8 @@ class DatabaseService {
       cas.activeAssignmentId = newAssignment.id;
     }
 
-    // Update Equipment status
-    if (eq && eq.status === 'Planned') {
-      eq.status = 'Testing';
-    }
+    // Recompute Equipment status and phase progression
+    this.recomputeEquipmentStatus(newAssignment.equipmentId || newAssignment.equipmentTag, newAssignment.projectId);
 
     // Notify assigned team member with full, explicit instructions
     const notification: NotificationItem = {
@@ -2038,6 +1477,7 @@ class DatabaseService {
     );
 
     this.persist();
+    firestoreService.saveAssignment(newAssignment).catch((err) => console.error('[Firestore] Error saving assignment:', err));
 
     // Broadcast real-time event
     realtimeHub.broadcast('assignment:created', { assignment: newAssignment, notification });
@@ -2098,7 +1538,41 @@ class DatabaseService {
     if (updates.priority) asg.priority = updates.priority;
     if (updates.instructions !== undefined) asg.instructions = updates.instructions;
     if (updates.location !== undefined) asg.location = updates.location;
-    if (updates.status) asg.status = updates.status;
+    if (updates.status) {
+      asg.status = updates.status;
+      if (updates.status === 'Cancelled') {
+        asg.active = false;
+        const eqTag = (asg.equipmentTag || '').trim().toUpperCase();
+        const affectedCasList = this.db.casActivities.filter(
+          (c) =>
+            c.id === asg.casActivityId ||
+            c.activeAssignmentId === asg.id ||
+            ((c.equipmentTag || '').trim().toUpperCase() === eqTag &&
+              c.atpCode === asg.atpCode &&
+              (!asg.projectId || !c.projectId || c.projectId === asg.projectId))
+        );
+
+        for (const cas of affectedCasList) {
+          const hasOtherAsg = this.db.assignments.some(
+            (other) =>
+              other.id !== asg.id &&
+              other.status !== 'Cancelled' &&
+              (other.casActivityId === cas.id ||
+                other.id === cas.activeAssignmentId ||
+                ((other.equipmentTag || '').trim().toUpperCase() === eqTag &&
+                  other.atpCode === cas.atpCode &&
+                  (!other.projectId || !cas.projectId || other.projectId === cas.projectId)))
+          );
+
+          if (!hasOtherAsg) {
+            cas.status = 'Planned';
+            cas.activeAssignmentId = undefined;
+            firestoreService.saveCASActivity(cas).catch(() => {});
+            realtimeHub.broadcast('cas:updated', { cas });
+          }
+        }
+      }
+    }
     if (updates.taskTitle) asg.taskTitle = updates.taskTitle;
 
     asg.updatedAt = now;
@@ -2112,9 +1586,97 @@ class DatabaseService {
     );
 
     this.persist();
+    firestoreService.saveAssignment(asg).catch((err) => console.error('[Firestore] Error updating assignment:', err));
+
+    // Recompute equipment status and phase progression
+    this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
 
     realtimeHub.broadcast('assignment:updated', { assignment: asg });
     return asg;
+  }
+
+  // Recompute equipment status and phase progression strictly based on valid, non-cancelled assignments
+  public recomputeEquipmentStatus(equipmentIdOrTag?: string, projectId?: string): EquipmentItem | null {
+    if (!equipmentIdOrTag) return null;
+    const searchTag = equipmentIdOrTag.trim().toUpperCase();
+    const eq =
+      this.db.equipment.find(
+        (e) =>
+          (e.id === equipmentIdOrTag || (e.tag || '').trim().toUpperCase() === searchTag) &&
+          (!projectId || !e.projectId || e.projectId === projectId)
+      ) ||
+      this.db.equipment.find(
+        (e) => e.id === equipmentIdOrTag || (e.tag || '').trim().toUpperCase() === searchTag
+      );
+
+    if (!eq) return null;
+
+    const eqTag = (eq.tag || '').trim().toUpperCase();
+    const activeAsgs = this.db.assignments.filter(
+      (a) =>
+        (!eq.projectId || !a.projectId || a.projectId === eq.projectId) &&
+        (a.equipmentId === eq.id || (a.equipmentTag || '').trim().toUpperCase() === eqTag) &&
+        a.status !== 'Cancelled'
+    );
+
+    const phases =
+      eq.atpPhases && eq.atpPhases.length > 0
+        ? eq.atpPhases
+        : ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'];
+    eq.atpStatusMap = eq.atpStatusMap || {};
+    let passedCount = 0;
+
+    for (const p of phases) {
+      const asgForPhase = activeAsgs.filter((a) => a.atpCode === p);
+      const isPassed = asgForPhase.some((a) =>
+        ['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed', 'Completed'].includes(a.status)
+      );
+      const isFailed = asgForPhase.some((a) =>
+        ['Failed', 'Returned for Correction', 'Approve–Fail'].includes(a.status)
+      );
+      const isTesting = asgForPhase.some((a) =>
+        ['In Progress', 'Submitted for Review', 'Testing'].includes(a.status)
+      );
+      const isAssigned = asgForPhase.some((a) =>
+        ['Assigned', 'Accepted'].includes(a.status)
+      );
+
+      if (isPassed) {
+        eq.atpStatusMap[p] = 'Passed';
+        passedCount++;
+      } else if (isFailed) {
+        eq.atpStatusMap[p] = 'Failed';
+      } else if (isTesting) {
+        eq.atpStatusMap[p] = 'Testing';
+      } else if (isAssigned) {
+        eq.atpStatusMap[p] = 'Assigned';
+      } else {
+        eq.atpStatusMap[p] = 'Planned';
+      }
+    }
+
+    eq.passedPhases = passedCount;
+    eq.totalPhases = phases.length;
+    eq.progressPercent = phases.length > 0 ? Math.round((passedCount / phases.length) * 100) : 0;
+
+    if (Object.values(eq.atpStatusMap).includes('Failed')) {
+      eq.status = 'Failed';
+    } else if (Object.values(eq.atpStatusMap).includes('Testing')) {
+      eq.status = 'Testing';
+    } else if (passedCount > 0 && passedCount === phases.length) {
+      eq.status = 'Passed';
+    } else if (passedCount > 0) {
+      eq.status = 'Testing';
+    } else if (Object.values(eq.atpStatusMap).includes('Assigned')) {
+      eq.status = 'Assigned';
+    } else {
+      eq.status = 'Planned';
+    }
+
+    this.persist();
+    firestoreService.saveEquipment(eq).catch((err) => console.error('[Firestore] Error saving equipment on recompute:', err));
+    realtimeHub.broadcast('equipment:updated', { equipment: eq });
+    return eq;
   }
 
   public deleteAssignment(adminUser: User, assignmentId: string): { success: boolean; message: string } {
@@ -2122,50 +1684,46 @@ class DatabaseService {
     if (idx === -1) throw new Error('Assignment not found');
     const asg = this.db.assignments[idx];
 
-    // Reset CAS activity status back to Planned
-    if (asg.casActivityId) {
-      const cas = this.db.casActivities.find((c) => c.id === asg.casActivityId);
-      if (cas) {
+    // 1. Remove any test executions & approvals for this assignment
+    this.db.executions = this.db.executions.filter((e) => e.assignmentId !== asg.id);
+    this.db.approvals = this.db.approvals.filter((ap) => ap.assignmentId !== asg.id);
+
+    // 2. Remove assignment from database FIRST so remaining calculations are clean
+    this.db.assignments.splice(idx, 1);
+
+    // 3. Reset CAS activity status back to Planned for any CAS activities linked to this assignment or equipment+phase
+    const eqTag = (asg.equipmentTag || '').trim().toUpperCase();
+    const affectedCasList = this.db.casActivities.filter(
+      (c) =>
+        c.id === asg.casActivityId ||
+        c.activeAssignmentId === asg.id ||
+        ((c.equipmentTag || '').trim().toUpperCase() === eqTag &&
+          c.atpCode === asg.atpCode &&
+          (!asg.projectId || !c.projectId || c.projectId === asg.projectId))
+    );
+
+    for (const cas of affectedCasList) {
+      const hasOtherAsg = this.db.assignments.some(
+        (other) =>
+          other.id !== asg.id &&
+          other.status !== 'Cancelled' &&
+          (other.casActivityId === cas.id ||
+            other.id === cas.activeAssignmentId ||
+            ((other.equipmentTag || '').trim().toUpperCase() === eqTag &&
+              other.atpCode === cas.atpCode &&
+              (!other.projectId || !cas.projectId || other.projectId === cas.projectId)))
+      );
+
+      if (!hasOtherAsg) {
         cas.status = 'Planned';
         cas.activeAssignmentId = undefined;
+        firestoreService.saveCASActivity(cas).catch(() => {});
         realtimeHub.broadcast('cas:updated', { cas });
       }
     }
 
-    // Recompute equipment status back to Planned if no remaining passed or active testing assignments
-    const eq = this.db.equipment.find((e) => e.id === asg.equipmentId);
-    if (eq) {
-      const otherAsgs = this.db.assignments.filter(
-        (a) => a.id !== asg.id && a.equipmentId === asg.equipmentId && a.active && a.status !== 'Cancelled'
-      );
-      const hasFailed = otherAsgs.some((a) => a.status === 'Failed' || a.status === 'Returned for Correction');
-      const hasTesting = otherAsgs.some(
-        (a) =>
-          a.status === 'In Progress' ||
-          a.status === 'Assigned' ||
-          a.status === 'Accepted' ||
-          a.status === 'Submitted for Review'
-      );
-      const hasPass = otherAsgs.length > 0 && otherAsgs.some((a) => a.status === 'Completed–Pass');
-
-      if (hasFailed) {
-        eq.status = 'Failed';
-      } else if (hasTesting) {
-        eq.status = 'Testing';
-      } else if (hasPass) {
-        eq.status = 'Passed';
-      } else {
-        eq.status = 'Planned';
-      }
-      realtimeHub.broadcast('equipment:updated', { equipment: eq });
-    }
-
-    // Remove any test executions & approvals for this assignment
-    this.db.executions = this.db.executions.filter((e) => e.assignmentId !== asg.id);
-    this.db.approvals = this.db.approvals.filter((ap) => ap.assignmentId !== asg.id);
-
-    // Remove assignment from database
-    this.db.assignments.splice(idx, 1);
+    // 4. Recompute equipment status back to Planned for this phase and overall
+    this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
 
     // Notify technician of task removal
     const notification: NotificationItem = {
@@ -2189,11 +1747,49 @@ class DatabaseService {
     );
 
     this.persist();
+    firestoreService.deleteAssignment(asg.id).catch((err) => console.error('[Firestore] Error deleting assignment:', err));
 
     // Broadcast real-time event
     realtimeHub.broadcast('assignment:deleted', { assignmentId: asg.id, assignedToUserId: asg.assignedToUserId });
 
     return { success: true, message: `Task for ${asg.equipmentTag} (${asg.atpCode}) has been successfully removed.` };
+  }
+
+  public resetAssignmentsToZero(adminUser?: User): { success: boolean; message: string } {
+    console.log('[DB] Resetting all assignments, executions, and approvals to zero as fresh...');
+    this.db.assignments = [];
+    this.db.executions = [];
+    this.db.approvals = [];
+
+    // Reset all CAS activities to Planned and clear activeAssignmentId
+    this.db.casActivities.forEach((cas) => {
+      cas.status = 'Planned';
+      cas.activeAssignmentId = undefined;
+    });
+
+    // Reset all equipment to Planned, 0 passed phases, 0 progress
+    this.db.equipment.forEach((eq) => {
+      eq.status = 'Planned';
+      eq.passedPhases = 0;
+      eq.progressPercent = 0;
+      eq.atpStatusMap = {};
+    });
+
+    if (adminUser) {
+      this.logAudit(adminUser, 'RESET_ASSIGNMENTS', 'TaskAssignment', 'all', 'Reset all task assignments to zero (fresh state).');
+    }
+
+    this.persist();
+
+    // Clear Cloud Firestore collections
+    firestoreService.clearAllAssignments().catch((err) => console.error('[Firestore] Error clearing assignments:', err));
+    firestoreService.saveCASChunks(this.db.casActivities).catch((err) => console.error('[Firestore] Error saving CAS chunks:', err));
+    firestoreService.saveEquipmentChunks(this.db.equipment).catch((err) => console.error('[Firestore] Error saving equipment chunks:', err));
+
+    // Broadcast system sync
+    realtimeHub.broadcast('system:sync', { message: 'All assignments reset to zero (fresh state).' });
+
+    return { success: true, message: 'All assignments, executions, and approvals have been reset to zero.' };
   }
 
   public reassignAssignment(adminUser: User, assignmentId: string, newUserId: string, remarks?: string): TaskAssignment {
@@ -2226,6 +1822,7 @@ class DatabaseService {
 
     this.logAudit(user, 'ACCEPT_ASSIGNMENT', 'TaskAssignment', asg.id, `Accepted task ${asg.equipmentTag}`);
     this.persist();
+    firestoreService.saveAssignment(asg).catch((err) => console.error('[Firestore] Error saving accepted task:', err));
 
     realtimeHub.broadcast('assignment:updated', { assignment: asg });
     return asg;
@@ -2272,6 +1869,8 @@ class DatabaseService {
 
     this.logAudit(user, 'START_TEST', 'TestExecution', exec.id, `Started testing ${asg.equipmentTag} (${asg.atpCode})`);
     this.persist();
+    firestoreService.saveExecution(exec).catch((err) => console.error('[Firestore] Error saving execution:', err));
+    firestoreService.saveAssignment(asg).catch((err) => console.error('[Firestore] Error saving task status:', err));
 
     realtimeHub.broadcast('execution:started', { assignment: asg, execution: exec });
     return { assignment: asg, execution: exec };
@@ -2343,6 +1942,18 @@ class DatabaseService {
     const cas = this.db.casActivities.find((c) => c.id === asg.casActivityId);
     if (cas) {
       cas.status = 'Submitted';
+      firestoreService.saveCASActivity(cas).catch((err) => console.error('[Firestore] Error saving CAS on submit:', err));
+    }
+
+    const eqOnSubmit = this.db.equipment.find(
+      (e) => (e.id === asg.equipmentId || e.tag.toUpperCase() === asg.equipmentTag.toUpperCase()) && (!asg.projectId || e.projectId === asg.projectId)
+    );
+    if (eqOnSubmit) {
+      eqOnSubmit.status = 'Testing';
+      eqOnSubmit.atpStatusMap = eqOnSubmit.atpStatusMap || {};
+      eqOnSubmit.atpStatusMap[asg.atpCode] = 'Testing';
+      firestoreService.saveEquipment(eqOnSubmit).catch((err) => console.error('[Firestore] Error saving equipment on submit:', err));
+      realtimeHub.broadcast('equipment:updated', { equipment: eqOnSubmit });
     }
 
     // Notify Administrator immediately
@@ -2362,6 +1973,8 @@ class DatabaseService {
     );
 
     this.persist();
+    firestoreService.saveExecution(exec).catch((err) => console.error('[Firestore] Error saving submitted execution:', err));
+    firestoreService.saveAssignment(asg).catch((err) => console.error('[Firestore] Error saving submitted assignment:', err));
 
     realtimeHub.broadcast('execution:submitted', { assignment: asg, execution: exec });
     return { assignment: asg, execution: exec };
@@ -2424,12 +2037,23 @@ class DatabaseService {
       if (cas) {
         cas.status = 'Approved Pass';
         cas.activeAssignmentId = undefined;
+        firestoreService.saveCASActivity(cas).catch((err) => console.error('[Firestore] Error saving CAS on pass:', err));
       }
       if (eq) {
-        eq.status = 'Passed';
+        eq.atpStatusMap = eq.atpStatusMap || {};
+        eq.atpStatusMap[asg.atpCode] = 'Passed';
+        const phases = eq.atpPhases && eq.atpPhases.length > 0 ? eq.atpPhases : ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'];
+        const passedCount = phases.filter((p) => eq.atpStatusMap && eq.atpStatusMap[p] === 'Passed').length;
+        eq.passedPhases = passedCount;
+        eq.totalPhases = phases.length;
+        eq.progressPercent = Math.round((passedCount / phases.length) * 100);
+        eq.status = passedCount === phases.length ? 'Passed' : 'Testing';
+        firestoreService.saveEquipment(eq).catch((err) => console.error('[Firestore] Error saving equipment on pass:', err));
+        realtimeHub.broadcast('equipment:updated', { equipment: eq });
       }
       if (exec) {
         exec.status = 'Approved';
+        firestoreService.saveExecution(exec).catch((err) => console.error('[Firestore] Error saving exec on pass:', err));
       }
 
       // Notify team member
@@ -2447,12 +2071,18 @@ class DatabaseService {
       if (cas) {
         cas.status = 'Approved Fail';
         cas.activeAssignmentId = undefined;
+        firestoreService.saveCASActivity(cas).catch((err) => console.error('[Firestore] Error saving CAS on fail:', err));
       }
       if (eq) {
+        eq.atpStatusMap = eq.atpStatusMap || {};
+        eq.atpStatusMap[asg.atpCode] = 'Failed';
         eq.status = 'Failed';
+        firestoreService.saveEquipment(eq).catch((err) => console.error('[Firestore] Error saving equipment on fail:', err));
+        realtimeHub.broadcast('equipment:updated', { equipment: eq });
       }
       if (exec) {
         exec.status = 'Rejected';
+        firestoreService.saveExecution(exec).catch((err) => console.error('[Firestore] Error saving exec on fail:', err));
       }
 
       // If retest requested, create retest assignment
@@ -2543,6 +2173,11 @@ class DatabaseService {
     );
 
     this.persist();
+    firestoreService.saveApproval(approval).catch((err) => console.error('[Firestore] Error saving approval:', err));
+    firestoreService.saveAssignment(asg).catch((err) => console.error('[Firestore] Error saving approved assignment:', err));
+    if (retestAssignment) {
+      firestoreService.saveAssignment(retestAssignment).catch((err) => console.error('[Firestore] Error saving retest assignment:', err));
+    }
 
     realtimeHub.broadcast('approval:decided', { approval, assignment: asg, retestAssignment });
     return { approval, assignment: asg, retestAssignment };
@@ -2654,6 +2289,9 @@ class DatabaseService {
     this.db.buildings.push(singleBuilding);
     this.logAudit(adminUser, 'CREATE_PROJECT', 'Project', newProject.id, `Created project ${newProject.name} (${newProject.code})`);
     this.persist();
+    firestoreService.saveProject(newProject).catch((err: any) => console.error('[Firestore] Error saving project:', err));
+    firestoreService.saveBuilding(singleBuilding).catch((err: any) => console.error('[Firestore] Error saving building:', err));
+    realtimeHub.broadcast('project:created', { project: newProject });
     return newProject;
   }
 
@@ -2691,10 +2329,12 @@ class DatabaseService {
       if (bld) {
         bld.name = `${project.name} Building`;
         bld.code = `${project.code}-BLD`;
+        firestoreService.saveBuilding(bld).catch((err: any) => console.error('[Firestore] Error updating building:', err));
       }
       this.db.assignments.filter((a) => a.projectId === projectId).forEach((a) => {
         a.projectName = project.name;
         if (bld) a.buildingName = bld.name;
+        firestoreService.saveAssignment(a).catch((err: any) => console.error('[Firestore] Error updating assignment project:', err));
       });
       this.db.casActivities.filter((c) => c.projectId === projectId).forEach((c) => {
         if (bld) c.buildingName = bld.name;
@@ -2703,6 +2343,8 @@ class DatabaseService {
 
     this.logAudit(adminUser, 'UPDATE_PROJECT', 'Project', project.id, `Updated project ${project.name} (${project.code})`);
     this.persist();
+    firestoreService.saveProject(project).catch((err: any) => console.error('[Firestore] Error updating project:', err));
+    realtimeHub.broadcast('project:updated', { project });
     return project;
   }
 
@@ -2720,6 +2362,8 @@ class DatabaseService {
 
     this.logAudit(adminUser, 'DELETE_PROJECT', 'Project', projectId, `Deleted project ${project.name} (${project.code})`);
     this.persist();
+    firestoreService.deleteProject(projectId).catch((err: any) => console.error('[Firestore] Error deleting project:', err));
+    realtimeHub.broadcast('project:deleted', { projectId });
     return true;
   }
 
@@ -2729,8 +2373,28 @@ class DatabaseService {
   }
 
   public getEquipment(query?: { projectId?: string; discipline?: string; search?: string }): EquipmentItem[] {
-    let list = this.db.equipment;
-    if (query?.projectId && query.projectId !== 'All') list = list.filter((e) => e.projectId === query.projectId);
+    const seen = new Map<string, EquipmentItem>();
+    const uniqueList: EquipmentItem[] = [];
+    for (const eq of this.db.equipment) {
+      const key = `${eq.projectId || ''}::${(eq.tag || '').trim().toUpperCase()}`;
+      if (!seen.has(key)) {
+        seen.set(key, eq);
+        uniqueList.push(eq);
+      } else {
+        const existing = seen.get(key)!;
+        if (eq.atpPhases && eq.atpPhases.length > 0) {
+          existing.atpPhases = Array.from(new Set([...(existing.atpPhases || []), ...eq.atpPhases]));
+        }
+        if (eq.atpStatusMap) {
+          existing.atpStatusMap = { ...(existing.atpStatusMap || {}), ...eq.atpStatusMap };
+        }
+      }
+    }
+
+    let list = uniqueList;
+    if (query?.projectId && query.projectId !== 'All') {
+      list = list.filter((e) => e.projectId === query.projectId);
+    }
     if (query?.discipline && query.discipline !== 'All') {
       list = list.filter((e) => e.discipline === query.discipline);
     }
@@ -2742,31 +2406,45 @@ class DatabaseService {
     const projectsMap = new Map(this.db.projects.map((p) => [p.id, p.name]));
 
     return list.map((eq) => {
+      const eqTag = (eq.tag || '').trim().toUpperCase();
       const eqAssignments = this.db.assignments.filter(
-        (a) => a.equipmentId === eq.id && a.active && a.status !== 'Cancelled'
+        (a) =>
+          (!eq.projectId || !a.projectId || a.projectId === eq.projectId) &&
+          (a.equipmentId === eq.id || (a.equipmentTag || '').trim().toUpperCase() === eqTag) &&
+          a.status !== 'Cancelled'
       );
       const phases = eq.atpPhases && eq.atpPhases.length > 0 ? eq.atpPhases : ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'];
 
-      const atpStatusMap: Record<string, 'Passed' | 'Failed' | 'Testing' | 'Planned'> = {};
+      const atpStatusMap: Record<string, 'Passed' | 'Failed' | 'Testing' | 'Assigned' | 'Planned'> = {};
       let passedCount = 0;
 
       for (const p of phases) {
         const asgForPhase = eqAssignments.filter((a) => a.atpCode === p);
-        if (asgForPhase.some((a) => a.status === 'Completed–Pass')) {
+        const hasPassed = asgForPhase.some((a) =>
+          ['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed', 'Completed'].includes(a.status)
+        );
+
+        const hasFailed = asgForPhase.some((a) =>
+          ['Failed', 'Returned for Correction', 'Approve–Fail'].includes(a.status)
+        );
+
+        const hasTesting = asgForPhase.some((a) =>
+          ['In Progress', 'Submitted for Review', 'Testing'].includes(a.status)
+        );
+
+        const hasAssigned = asgForPhase.some((a) =>
+          ['Assigned', 'Accepted'].includes(a.status)
+        );
+
+        if (hasPassed) {
           atpStatusMap[p] = 'Passed';
           passedCount++;
-        } else if (asgForPhase.some((a) => a.status === 'Failed' || a.status === 'Returned for Correction')) {
+        } else if (hasFailed) {
           atpStatusMap[p] = 'Failed';
-        } else if (
-          asgForPhase.some(
-            (a) =>
-              a.status === 'In Progress' ||
-              a.status === 'Submitted for Review' ||
-              a.status === 'Accepted' ||
-              a.status === 'Assigned'
-          )
-        ) {
+        } else if (hasTesting) {
           atpStatusMap[p] = 'Testing';
+        } else if (hasAssigned) {
+          atpStatusMap[p] = 'Assigned';
         } else {
           atpStatusMap[p] = 'Planned';
         }
@@ -2775,7 +2453,7 @@ class DatabaseService {
       const totalPhases = phases.length;
       const progressPercent = totalPhases > 0 ? Math.round((passedCount / totalPhases) * 100) : 0;
 
-      let currentStatus: 'Planned' | 'Testing' | 'Passed' | 'Failed' = 'Planned';
+      let currentStatus: 'Planned' | 'Assigned' | 'Testing' | 'Passed' | 'Failed' = 'Planned';
       if (Object.values(atpStatusMap).includes('Failed')) {
         currentStatus = 'Failed';
       } else if (Object.values(atpStatusMap).includes('Testing')) {
@@ -2784,6 +2462,8 @@ class DatabaseService {
         currentStatus = 'Passed';
       } else if (passedCount > 0) {
         currentStatus = 'Testing';
+      } else if (Object.values(atpStatusMap).includes('Assigned')) {
+        currentStatus = 'Assigned';
       } else {
         currentStatus = 'Planned';
       }
@@ -2818,8 +2498,8 @@ class DatabaseService {
     limit?: number;
     offset?: number;
   }): { items: CASActivity[]; total: number } {
-    let list = this.db.casActivities;
-    if (query?.projectId && query.projectId !== 'All') list = list.filter((c) => c.projectId === query.projectId);
+    const targetProj = query?.projectId && query.projectId !== 'All' ? query.projectId : (this.db.projects[0]?.id || 'prj-01');
+    let list = this.db.casActivities.filter((c) => c.projectId === targetProj);
     if (query?.discipline && query.discipline !== 'All') {
       list = list.filter((c) => c.discipline === query.discipline);
     }
@@ -2841,8 +2521,9 @@ class DatabaseService {
     return { items: list.slice(offset, offset + limit), total };
   }
 
-  public getAssignments(user: User, filters?: { status?: string; discipline?: string }): TaskAssignment[] {
-    let list = this.db.assignments;
+  public getAssignments(user: User, filters?: { status?: string; discipline?: string; projectId?: string }): TaskAssignment[] {
+    const targetProj = filters?.projectId && filters.projectId !== 'All' ? filters.projectId : (user.primaryProjectId || this.db.projects[0]?.id || 'prj-01');
+    let list = this.db.assignments.filter((a) => a.projectId === targetProj);
 
     // Team members see ONLY their own assigned work
     if (user.role !== 'admin') {
@@ -2886,6 +2567,7 @@ class DatabaseService {
     this.db.checklists.push(newChk);
     this.logAudit(adminUser, 'CREATE_CHECKLIST', 'Checklist', newChk.id, `Created ${newChk.title} (${newChk.revision})`);
     this.persist();
+    firestoreService.saveChecklist(newChk).catch((err) => console.error('[Firestore] Error saving checklist:', err));
     realtimeHub.broadcast('checklist:created', { checklist: newChk });
     return newChk;
   }
@@ -2906,6 +2588,7 @@ class DatabaseService {
 
     this.logAudit(adminUser, 'UPDATE_CHECKLIST', 'Checklist', chk.id, `Updated ${chk.title} (${chk.code})`);
     this.persist();
+    firestoreService.saveChecklist(chk).catch((err) => console.error('[Firestore] Error updating checklist:', err));
     realtimeHub.broadcast('checklist:updated', { checklist: chk });
     return chk;
   }
@@ -2928,6 +2611,7 @@ class DatabaseService {
     this.db.checklists.splice(idx, 1);
     this.logAudit(adminUser, 'DELETE_CHECKLIST', 'Checklist', checklistId, `Deleted ${chk.title} (${chk.code})`);
     this.persist();
+    firestoreService.deleteChecklist(checklistId).catch((err) => console.error('[Firestore] Error deleting checklist:', err));
     realtimeHub.broadcast('checklist:deleted', { checklistId });
     return { success: true, message: `Checklist "${chk.title}" successfully removed.` };
   }
@@ -3049,6 +2733,10 @@ class DatabaseService {
       `Created CAS activity ${newCas.activityNumber} for ${tag} (${data.atpCode})`
     );
     this.persist();
+    firestoreService.saveCASActivity(newCas).catch((err) => console.error('[Firestore] Error saving CAS activity:', err));
+    if (eq) {
+      firestoreService.saveEquipment(eq).catch((err) => console.error('[Firestore] Error saving equipment:', err));
+    }
 
     realtimeHub.broadcast('cas:created', { cas: newCas });
     return newCas;
@@ -3119,6 +2807,10 @@ class DatabaseService {
 
     this.logAudit(adminUser, 'UPDATE_CAS', 'CASActivity', cas.id, `Updated CAS activity ${cas.activityNumber} (${cas.equipmentTag})`);
     this.persist();
+    firestoreService.saveCASActivity(cas).catch((err) => console.error('[Firestore] Error updating CAS activity:', err));
+    if (eq) {
+      firestoreService.saveEquipment(eq).catch((err) => console.error('[Firestore] Error updating equipment:', err));
+    }
 
     realtimeHub.broadcast('cas:updated', { cas });
     return cas;
@@ -3158,41 +2850,238 @@ class DatabaseService {
         // If all CAS activities are deleted, remove from Equipment Dictionary
         const removedEq = this.db.equipment.splice(eqIdx, 1)[0];
         this.logAudit(adminUser, 'DELETE_EQUIPMENT', 'EquipmentItem', removedEq.id, `Removed ${removedEq.tag} as all CAS activities were deleted`);
+        firestoreService.deleteEquipment(removedEq.id).catch((err) => console.error('[Firestore] Error deleting equipment:', err));
         realtimeHub.broadcast('equipment:deleted', { equipmentId: removedEq.id });
       } else {
         // Update remaining required phases on equipment
         const eq = this.db.equipment[eqIdx];
         eq.atpPhases = Array.from(new Set(remainingCas.map((c) => c.atpCode)));
+        firestoreService.saveEquipment(eq).catch((err) => console.error('[Firestore] Error saving equipment:', err));
         realtimeHub.broadcast('equipment:updated', { equipment: eq });
       }
     }
 
     this.logAudit(adminUser, 'DELETE_CAS', 'CASActivity', cas.id, `Deleted CAS activity ${cas.activityNumber || cas.id} (${cas.equipmentTag})`);
     this.persist();
+    firestoreService.deleteCASActivity(id).catch((err) => console.error('[Firestore] Error deleting CAS activity:', err));
 
     realtimeHub.broadcast('cas:deleted', { casId: id });
     return { success: true, message: `CAS activity ${cas.activityNumber || id} successfully deleted.` };
   }
 
-  // Batch import CAS activities with duplicate detection & auto-equipment sync
-  public importCASActivities(
+  // Batch delete CAS activities (by list of IDs, entire project schedule, or filtered)
+  public async deleteCASActivitiesBatch(
     adminUser: User,
-    activities: Partial<CASActivity>[]
-  ): { addedCount: number; duplicateCount: number } {
+    params: {
+      ids?: string[];
+      projectId?: string;
+      deleteAllForProject?: boolean;
+      discipline?: string;
+      atpCode?: string;
+    }
+  ): Promise<{ success: boolean; deletedCount: number; message: string }> {
+    let toDeleteIds: Set<string>;
+
+    if (params.deleteAllForProject && params.projectId) {
+      let list = this.db.casActivities.filter((c) => c.projectId === params.projectId);
+      if (params.discipline && params.discipline !== 'All') {
+        list = list.filter((c) => c.discipline === params.discipline);
+      }
+      if (params.atpCode && params.atpCode !== 'All') {
+        list = list.filter((c) => c.atpCode === params.atpCode);
+      }
+      toDeleteIds = new Set(list.map((c) => c.id));
+    } else if (params.ids && params.ids.length > 0) {
+      toDeleteIds = new Set(params.ids);
+    } else {
+      return { success: false, deletedCount: 0, message: 'No CAS activities specified for deletion.' };
+    }
+
+    if (toDeleteIds.size === 0) {
+      return { success: true, deletedCount: 0, message: 'No matching activities found to delete.' };
+    }
+
+    const count = toDeleteIds.size;
+    const targetProj = params.projectId || this.db.casActivities.find((c) => toDeleteIds.has(c.id))?.projectId;
+
+    // Remove linked assignments
+    this.db.assignments = this.db.assignments.filter((a) => {
+      if (a.casActivityId && toDeleteIds.has(a.casActivityId)) {
+        return false;
+      }
+      return true;
+    });
+
+    // Remove the activities
+    this.db.casActivities = this.db.casActivities.filter((c) => !toDeleteIds.has(c.id));
+
+    // Update equipment for the target project
+    if (targetProj) {
+      const remainingProjectCAS = this.db.casActivities.filter((c) => c.projectId === targetProj);
+      if (remainingProjectCAS.length === 0 && params.deleteAllForProject && (!params.discipline || params.discipline === 'All') && (!params.atpCode || params.atpCode === 'All')) {
+        // When entire project CAS schedule is wiped, also clear equipment for that project so new CAS sheet populates fresh
+        this.db.equipment = this.db.equipment.filter((e) => e.projectId !== targetProj);
+      } else {
+        // Sync equipment phases with remaining CAS
+        const eqInProj = this.db.equipment.filter((e) => e.projectId === targetProj);
+        for (const eq of eqInProj) {
+          const eqCas = remainingProjectCAS.filter((c) => c.equipmentTag.toUpperCase() === eq.tag.toUpperCase());
+          if (eqCas.length === 0) {
+            this.db.equipment = this.db.equipment.filter((e) => e.id !== eq.id);
+          } else {
+            eq.atpPhases = Array.from(new Set(eqCas.map((c) => c.atpCode)));
+          }
+        }
+      }
+    }
+
+    this.logAudit(
+      adminUser,
+      'BATCH_DELETE_CAS',
+      'CASActivity',
+      'batch',
+      `Deleted ${count} CAS activities${params.deleteAllForProject ? ` (all activities for project ${targetProj})` : ''}`
+    );
+
+    this.persist();
+
+    // Cloud Firestore Sync
+    try {
+      await firestoreService.saveCASChunks(this.db.casActivities);
+      await firestoreService.saveEquipmentChunks(this.db.equipment);
+    } catch (fsErr) {
+      console.error('[Firestore] Error saving after batch delete:', fsErr);
+    }
+
+    realtimeHub.broadcast('cas:batch_deleted', {
+      count,
+      projectId: targetProj,
+      deleteAllForProject: !!params.deleteAllForProject,
+    });
+    realtimeHub.broadcast('system:sync', { timestamp: new Date().toISOString() });
+
+    return {
+      success: true,
+      deletedCount: count,
+      message: `Successfully deleted ${count} CAS activities.`,
+    };
+  }
+
+  // Batch update CAS activities (e.g. bulk discipline, atpCode, planned dates, system, building)
+  public async updateCASActivitiesBatch(
+    adminUser: User,
+    params: {
+      ids: string[];
+      updates: {
+        discipline?: Discipline;
+        atpCode?: ATPCode;
+        system?: string;
+        buildingName?: string;
+        plannedStartDate?: string;
+        plannedFinishDate?: string;
+      };
+    }
+  ): Promise<{ success: boolean; updatedCount: number; message: string }> {
+    if (!params.ids || params.ids.length === 0) {
+      return { success: false, updatedCount: 0, message: 'No CAS activities selected for bulk update.' };
+    }
+
+    const idSet = new Set(params.ids);
+    let count = 0;
+    const affectedTags = new Set<string>();
+    const affectedProjectIds = new Set<string>();
+
+    for (const cas of this.db.casActivities) {
+      if (idSet.has(cas.id)) {
+        if (params.updates.discipline) cas.discipline = params.updates.discipline;
+        if (params.updates.atpCode) cas.atpCode = params.updates.atpCode;
+        if (params.updates.system !== undefined) cas.system = params.updates.system;
+        if (params.updates.buildingName !== undefined) cas.buildingName = params.updates.buildingName;
+        if (params.updates.plannedStartDate) cas.plannedStartDate = params.updates.plannedStartDate;
+        if (params.updates.plannedFinishDate) cas.plannedFinishDate = params.updates.plannedFinishDate;
+        cas.updatedAt = new Date().toISOString();
+
+        affectedTags.add(cas.equipmentTag.toUpperCase());
+        if (cas.projectId) affectedProjectIds.add(cas.projectId);
+        count++;
+      }
+    }
+
+    // Sync equipment if discipline or atpCode changed
+    for (const eq of this.db.equipment) {
+      if (affectedTags.has(eq.tag.toUpperCase())) {
+        const matchingCas = this.db.casActivities.filter(
+          (c) => c.equipmentTag.toUpperCase() === eq.tag.toUpperCase() && c.projectId === eq.projectId
+        );
+        if (matchingCas.length > 0) {
+          eq.atpPhases = Array.from(new Set(matchingCas.map((c) => c.atpCode)));
+          if (params.updates.discipline) {
+            eq.discipline = params.updates.discipline;
+          }
+        }
+      }
+    }
+
+    this.logAudit(
+      adminUser,
+      'BATCH_UPDATE_CAS',
+      'CASActivity',
+      'batch',
+      `Bulk updated ${count} CAS activities.`
+    );
+
+    this.persist();
+
+    try {
+      await firestoreService.saveCASChunks(this.db.casActivities);
+      await firestoreService.saveEquipmentChunks(this.db.equipment);
+    } catch (fsErr) {
+      console.error('[Firestore] Error saving after batch update:', fsErr);
+    }
+
+    realtimeHub.broadcast('cas:batch_updated', {
+      count,
+      ids: params.ids,
+      updates: params.updates,
+    });
+    realtimeHub.broadcast('system:sync', { timestamp: new Date().toISOString() });
+
+    return {
+      success: true,
+      updatedCount: count,
+      message: `Successfully updated ${count} CAS activities.`,
+    };
+  }
+
+  // Batch import CAS activities with duplicate detection & auto-equipment sync
+  public async importCASActivities(
+    adminUser: User,
+    activities: Partial<CASActivity>[],
+    targetProjectId?: string,
+    replaceExisting?: boolean
+  ): Promise<{ addedCount: number; duplicateCount: number; total: number }> {
     let addedCount = 0;
     let duplicateCount = 0;
     const now = new Date().toISOString();
-    const defaultProjectId = adminUser.primaryProjectId || (adminUser.projectIds && adminUser.projectIds[0]) || 'prj-01';
+    const defaultProjectId = targetProjectId || adminUser.primaryProjectId || (adminUser.projectIds && adminUser.projectIds[0]) || 'prj-01';
+
+    if (replaceExisting) {
+      console.log(`[DB] replaceExisting=true: Wiping previous CAS activities and equipment for project ${defaultProjectId}`);
+      await this.deleteCASActivitiesBatch(adminUser, {
+        projectId: defaultProjectId,
+        deleteAllForProject: true,
+      });
+    }
 
     for (const raw of activities) {
       const eqTag = (raw.equipmentTag || '').trim().toUpperCase();
       if (!eqTag) continue;
 
-      const actProjectId = raw.projectId || defaultProjectId;
+      const actProjectId = targetProjectId || raw.projectId || defaultProjectId;
       const atpCode = (raw.atpCode || 'ATP-02') as ATPCode;
       const atpSubType = raw.atpSubType || null;
 
-      // Duplicate detection
+      // Duplicate detection within project
       const exists = this.db.casActivities.some(
         (c) =>
           c.projectId === actProjectId &&
@@ -3207,17 +3096,17 @@ class DatabaseService {
         const discipline = (raw.discipline || 'Mechanical') as DisciplineType;
         const system = raw.system || (discipline === 'Electrical' ? 'Electrical Distribution' : discipline === 'ICT' ? 'Building Management System' : 'HVAC Distribution');
         const buildingName = raw.buildingName || 'Main Building';
-        const description = raw.description || `${atpCode} commissioning for ${eqTag}`;
+        const description = raw.description || `${atpCode}${atpSubType ? ' (' + atpSubType + ')' : ''} commissioning for ${eqTag}`;
         const plannedStartDate = raw.plannedStartDate || raw.plannedDate || now.split('T')[0];
         const plannedFinishDate = raw.plannedFinishDate || raw.plannedDate || new Date(Date.now() + 86400000 * 3).toISOString().split('T')[0];
 
-        // Ensure equipment exists in Equipment Dictionary
+        // Ensure equipment exists in Equipment Dictionary for this project
         let eq = this.db.equipment.find(
           (e) => e.projectId === actProjectId && e.tag.toUpperCase() === eqTag
         );
         if (!eq) {
           eq = {
-            id: `eq-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+            id: `eq-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
             projectId: actProjectId,
             projectName: this.db.projects.find((p) => p.id === actProjectId)?.name || 'Project',
             buildingId: this.db.buildings.find((b) => b.projectId === actProjectId)?.id || 'bld-01',
@@ -3243,15 +3132,21 @@ class DatabaseService {
           this.db.equipment.push(eq);
           realtimeHub.broadcast('equipment:created', { equipment: eq });
         } else {
+          if (discipline) eq.discipline = discipline;
+          if (system) eq.system = system;
+          if (buildingName) eq.buildingName = buildingName;
+          if (raw.equipmentName) eq.name = raw.equipmentName;
           if (!eq.atpPhases) eq.atpPhases = [];
           if (!eq.atpPhases.includes(atpCode)) {
             eq.atpPhases.push(atpCode);
-            realtimeHub.broadcast('equipment:updated', { equipment: eq });
           }
+          if (!eq.atpStatusMap) eq.atpStatusMap = {};
+          if (!eq.atpStatusMap[atpCode]) eq.atpStatusMap[atpCode] = 'Planned';
+          realtimeHub.broadcast('equipment:updated', { equipment: eq });
         }
 
         const newAct: CASActivity = {
-          id: `cas-${this.db.casActivities.length + 1}`,
+          id: `cas-${Date.now()}-${Math.floor(Math.random() * 100000)}`,
           projectId: actProjectId,
           equipmentId: eq.id,
           equipmentTag: eqTag,
@@ -3261,7 +3156,7 @@ class DatabaseService {
           buildingName,
           atpCode,
           atpSubType: atpSubType as any,
-          phaseName: raw.phaseName || `${atpCode} Testing & Commissioning`,
+          phaseName: raw.phaseName || `${atpCode}${atpSubType ? ' (' + atpSubType + ')' : ''} Testing & Commissioning`,
           activityNumber: raw.activityNumber || `CAS#${this.db.casActivities.length + 1000}`,
           description,
           plannedStartDate,
@@ -3280,11 +3175,127 @@ class DatabaseService {
       'IMPORT_CAS',
       'CASActivity',
       'batch',
-      `Imported ${addedCount} activities, skipped ${duplicateCount} duplicates`
+      `Imported ${addedCount} activities into project ${defaultProjectId}, skipped ${duplicateCount} duplicates`
     );
     this.persist();
-    realtimeHub.broadcast('system:sync', { type: 'cas_import', addedCount });
-    return { addedCount, duplicateCount };
+
+    // Persist directly to Google Cloud Firestore
+    try {
+      console.log(`[Firestore] Syncing ${this.db.casActivities.length} CAS activities and ${this.db.equipment.length} equipment items to Cloud Firestore...`);
+      await firestoreService.saveCASChunks(this.db.casActivities);
+      await firestoreService.saveEquipmentChunks(this.db.equipment);
+      console.log('[Firestore] Permanent cloud saving complete.');
+    } catch (fsErr) {
+      console.error('[Firestore] Error saving imported activities to Cloud Firestore:', fsErr);
+    }
+
+    realtimeHub.broadcast('system:sync', { type: 'cas_import', addedCount, projectId: defaultProjectId });
+    const projectTotal = this.db.casActivities.filter((c) => c.projectId === defaultProjectId).length;
+    return { addedCount, duplicateCount, total: projectTotal };
+  }
+
+  // ==========================================
+  // Persistent Settings (User & System Governance)
+  // ==========================================
+  public getUserSettings(userId: string): UserSettings {
+    if (!this.db.userSettings) {
+      this.db.userSettings = {};
+    }
+    const user = this.db.users.find((u) => u.id === userId);
+    if (!this.db.userSettings[userId]) {
+      // First-time baseline only if no configuration exists for this user
+      const defaultProj = user?.primaryProjectId || (user?.projectIds && user.projectIds[0]) || 'prj-01';
+      this.db.userSettings[userId] = {
+        userId,
+        theme: user?.theme || 'slate',
+        compactMode: false,
+        defaultProjectId: defaultProj,
+        defaultPriority: 'High',
+        defaultDiscipline: user?.discipline || 'All',
+        autoRefreshSeconds: 30,
+        tablePageSize: 25,
+        notificationsEmail: true,
+        notificationsTaskAssigned: true,
+        notificationsReviewReady: true,
+        notificationsOverdueAlerts: true,
+        dateFormat: 'YYYY-MM-DD',
+        timeZone: 'Asia/Riyadh (UTC+3)',
+        signoffTitle: user?.role === 'admin' ? 'Lead Commissioning Authority' : `${user?.discipline || 'MEP'} Commissioning Specialist`,
+        customNotes: '',
+        updatedAt: new Date().toISOString(),
+      };
+      this.persist();
+    }
+    return this.db.userSettings[userId];
+  }
+
+  public updateUserSettings(userId: string, updates: Partial<UserSettings>): UserSettings {
+    const current = this.getUserSettings(userId);
+    const updated: UserSettings = {
+      ...current,
+      ...updates,
+      userId,
+      updatedAt: new Date().toISOString(),
+    };
+    this.db.userSettings![userId] = updated;
+
+    // Synchronize linked profile attributes on User entity
+    const user = this.db.users.find((u) => u.id === userId);
+    if (user) {
+      if (updates.theme && updates.theme !== user.theme) {
+        user.theme = updates.theme;
+        firestoreService.saveUser(user).catch((err) => console.error('[Firestore] Error syncing user theme to user record:', err));
+        realtimeHub.broadcast('user:updated', { user });
+      }
+      if (updates.defaultDiscipline && updates.defaultDiscipline !== user.discipline) {
+        user.discipline = updates.defaultDiscipline;
+      }
+      if (updates.defaultProjectId && (!user.projectIds || !user.projectIds.includes(updates.defaultProjectId))) {
+        user.projectIds = Array.from(new Set([...(user.projectIds || []), updates.defaultProjectId]));
+        user.primaryProjectId = updates.defaultProjectId;
+      }
+    }
+
+    this.persist();
+    firestoreService.saveUserSettings(userId, updated).catch((err) => console.error('[Firestore] Error saving user settings:', err));
+    realtimeHub.broadcast('settings:user_updated', { userId, settings: updated });
+    return updated;
+  }
+
+  public getSystemSettings(): SystemSettings {
+    if (!this.db.systemSettings) {
+      this.db.systemSettings = {
+        companyName: 'MEP Commissioning Management Portal',
+        portalTitle: 'Testing & Commissioning Operations System',
+        leadCommissioningAgent: 'Amersohail',
+        minPhotoEvidenceCount: 3,
+        enforceMandatoryPhotos: true,
+        defaultInspectionNoticeHours: 24,
+        allowTechnicianSelfAssignment: true,
+        requireWitnessSignoff: true,
+        defaultLocation: 'KAFD Building',
+        safetyNotice: 'All field testing personnel must wear certified PPE: hard hat, safety glasses, high-visibility vest, and steel-toe boots.',
+        updatedAt: new Date().toISOString(),
+      };
+      this.persist();
+      firestoreService.saveSystemSettings(this.db.systemSettings).catch((err) => console.error('[Firestore] Error saving initial system settings:', err));
+    }
+    return this.db.systemSettings;
+  }
+
+  public updateSystemSettings(adminUser: User, updates: Partial<SystemSettings>): SystemSettings {
+    const current = this.getSystemSettings();
+    const updated: SystemSettings = {
+      ...current,
+      ...updates,
+      updatedAt: new Date().toISOString(),
+    };
+    this.db.systemSettings = updated;
+    this.logAudit(adminUser, 'UPDATE_SYSTEM_SETTINGS', 'SystemSettings', 'global', 'Updated system-wide commissioning configuration');
+    this.persist();
+    firestoreService.saveSystemSettings(updated).catch((err) => console.error('[Firestore] Error saving system settings:', err));
+    realtimeHub.broadcast('settings:system_updated', { settings: updated });
+    return updated;
   }
 }
 

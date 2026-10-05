@@ -17,17 +17,45 @@ import {
   X,
   Copy,
   Check,
+  Palette,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
-import { Discipline, User } from '../types';
+import { Discipline, User, ThemeName } from '../types';
+import { THEMES_LIST, getThemeConfig } from '../utils/theme';
 
 export const TeamManager: React.FC = () => {
   const { user: currentUser, broadcastRefresh, projects, selectedProjectId } = useAuth();
+  const { teamMembers: liveTeamMembers } = useRealtime();
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [projectFilter, setProjectFilter] = useState<string>(selectedProjectId || 'All');
+  const activeProjectId = selectedProjectId && selectedProjectId !== 'All' ? selectedProjectId : (projects[0]?.id || '');
+  const [projectFilter, setProjectFilter] = useState<string>(activeProjectId);
+
+  // Sync projectFilter if selectedProjectId changes
+  useEffect(() => {
+    if (selectedProjectId && selectedProjectId !== 'All') {
+      setProjectFilter(selectedProjectId);
+    }
+  }, [selectedProjectId]);
+
+  // Live real-time sync when snapshot triggers
+  useEffect(() => {
+    if (liveTeamMembers) {
+      setUsers(
+        liveTeamMembers.filter((u) => {
+          if (projectFilter === 'All' || !projectFilter) return true;
+          if (u.role === 'admin') return true;
+          if (u.primaryProjectId === projectFilter) return true;
+          if (u.projectIds && u.projectIds.includes(projectFilter)) return true;
+          return false;
+        })
+      );
+      setLoading(false);
+    }
+  }, [liveTeamMembers, projectFilter]);
 
   // Create User Modal
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -36,23 +64,23 @@ export const TeamManager: React.FC = () => {
   const [newEmail, setNewEmail] = useState('');
   const [newDiscipline, setNewDiscipline] = useState<Discipline>('Mechanical');
   const [newRole, setNewRole] = useState<'admin' | 'team_member'>('team_member');
-  const [newProjectId, setNewProjectId] = useState<string>(
-    selectedProjectId && selectedProjectId !== 'All' ? selectedProjectId : 'prj-01'
-  );
+  const [newProjectId, setNewProjectId] = useState<string>(projectFilter);
   const [newPhone, setNewPhone] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [newTheme, setNewTheme] = useState<ThemeName>('slate');
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
-  // Edit User Modal (Change username, name, email, discipline, role)
+  // Edit User Modal (Change username, name, email, discipline, role, theme)
   const [editUser, setEditUser] = useState<User | null>(null);
   const [editUsername, setEditUsername] = useState('');
   const [editFullName, setEditFullName] = useState('');
   const [editEmail, setEditEmail] = useState('');
   const [editDiscipline, setEditDiscipline] = useState<Discipline>('Mechanical');
   const [editRole, setEditRole] = useState<'admin' | 'team_member'>('team_member');
-  const [editProjectId, setEditProjectId] = useState<string>('prj-01');
+  const [editProjectId, setEditProjectId] = useState<string>(projects[0]?.id || '');
   const [editPhone, setEditPhone] = useState('');
+  const [editTheme, setEditTheme] = useState<ThemeName>('slate');
   const [editError, setEditError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -131,6 +159,7 @@ export const TeamManager: React.FC = () => {
         password: newPassword,
         projectIds: [newProjectId],
         primaryProjectId: newProjectId,
+        theme: newTheme,
       });
 
       broadcastRefresh();
@@ -140,11 +169,22 @@ export const TeamManager: React.FC = () => {
       setNewEmail('');
       setNewPhone('');
       setNewPassword('');
+      setNewTheme('slate');
       await loadUsers();
     } catch (err: any) {
       setCreateError(err.message || 'Failed to create team member');
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleQuickThemeChange = async (userId: string, targetTheme: ThemeName) => {
+    try {
+      await api.updateUser(userId, { theme: targetTheme });
+      broadcastRefresh();
+      await loadUsers();
+    } catch (err: any) {
+      alert(err.message || 'Failed to update theme');
     }
   };
 
@@ -156,7 +196,8 @@ export const TeamManager: React.FC = () => {
     setEditDiscipline((u.discipline as Discipline) || 'Mechanical');
     setEditRole(u.role);
     setEditPhone(u.phone || '');
-    setEditProjectId((u.projectIds && u.projectIds[0]) || u.primaryProjectId || 'prj-01');
+    setEditProjectId((u.projectIds && u.projectIds[0]) || u.primaryProjectId || projects[0]?.id || '');
+    setEditTheme(u.theme || 'slate');
     setEditError(null);
   };
 
@@ -181,6 +222,7 @@ export const TeamManager: React.FC = () => {
         phone: editPhone.trim(),
         projectIds: [editProjectId],
         primaryProjectId: editProjectId,
+        theme: editTheme,
       });
 
       broadcastRefresh();
@@ -349,7 +391,6 @@ export const TeamManager: React.FC = () => {
               onChange={(e) => setProjectFilter(e.target.value)}
               className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-white focus:border-cyan-500 focus:outline-none font-medium"
             >
-              <option value="All">All Projects ({projects.length})</option>
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
@@ -374,6 +415,7 @@ export const TeamManager: React.FC = () => {
                   <th className="px-4 py-3 font-semibold">Email</th>
                   <th className="px-4 py-3 font-semibold">Discipline</th>
                   <th className="px-4 py-3 font-semibold">Role</th>
+                  <th className="px-4 py-3 font-semibold">Theme Palette</th>
                   <th className="px-4 py-3 font-semibold">Status</th>
                   <th className="px-4 py-3 font-semibold text-right">Actions</th>
                 </tr>
@@ -395,7 +437,7 @@ export const TeamManager: React.FC = () => {
                     <td className="px-4 py-3">
                       {u.role === 'admin' ? (
                         <span className="rounded bg-cyan-950 px-2 py-0.5 text-[10px] font-bold text-cyan-300 border border-cyan-800/40">
-                          All Projects (Admin)
+                          Primary Admin
                         </span>
                       ) : (
                         <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-300">
@@ -403,7 +445,7 @@ export const TeamManager: React.FC = () => {
                             (p) =>
                               (u.projectIds && u.projectIds.includes(p.id)) ||
                               u.primaryProjectId === p.id
-                          )?.name || 'KAFD Commercial Tower'}
+                          )?.name || 'General Operations'}
                         </span>
                       )}
                     </td>
@@ -430,6 +472,27 @@ export const TeamManager: React.FC = () => {
                       <span className="font-mono text-xs text-slate-300">
                         {u.role === 'admin' ? 'Primary Administrator' : 'Field Technician'}
                       </span>
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="flex items-center space-x-2">
+                        <span
+                          className="h-3 w-3 rounded-full shrink-0 shadow-sm border border-slate-700"
+                          style={{ backgroundColor: getThemeConfig(u.theme || 'slate').accent }}
+                          title={`Active Accent: ${getThemeConfig(u.theme || 'slate').name}`}
+                        />
+                        <select
+                          value={u.theme || 'slate'}
+                          onChange={(e) => handleQuickThemeChange(u.id, e.target.value as ThemeName)}
+                          className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-white focus:border-cyan-500 focus:outline-none max-w-[155px]"
+                          title="Assign theme to team member"
+                        >
+                          {THEMES_LIST.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                     </td>
                     <td className="px-4 py-3">
                       <span
@@ -569,10 +632,9 @@ export const TeamManager: React.FC = () => {
                     onChange={(e) => setNewDiscipline(e.target.value as Discipline)}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-cyan-500 focus:outline-none"
                   >
-                    <option value="Mechanical">Mechanical (HVAC, Plumbing)</option>
-                    <option value="Electrical">Electrical (Power, LV/MV)</option>
-                    <option value="ICT">ICT (Fire Alarm, BMS, ELV)</option>
-                    <option value="Multi-Discipline">Multi-Discipline</option>
+                    <option value="Mechanical">Mechanical</option>
+                    <option value="Electrical">Electrical</option>
+                    <option value="ICT">ICT</option>
                   </select>
                 </div>
 
@@ -602,6 +664,29 @@ export const TeamManager: React.FC = () => {
                     </option>
                   ))}
                 </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">
+                  Default Theme Palette (16 Presets)
+                </label>
+                <div className="flex items-center space-x-2">
+                  <span
+                    className="h-4 w-4 rounded-full shrink-0 shadow-sm border border-slate-700"
+                    style={{ backgroundColor: getThemeConfig(newTheme).accent }}
+                  />
+                  <select
+                    value={newTheme}
+                    onChange={(e) => setNewTheme(e.target.value as ThemeName)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-cyan-500 focus:outline-none"
+                  >
+                    {THEMES_LIST.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name} ({t.badge} · {t.category})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div>
@@ -718,7 +803,6 @@ export const TeamManager: React.FC = () => {
                     <option value="Mechanical">Mechanical</option>
                     <option value="Electrical">Electrical</option>
                     <option value="ICT">ICT</option>
-                    <option value="Multi-Discipline">Multi-Discipline</option>
                   </select>
                 </div>
 
@@ -748,6 +832,29 @@ export const TeamManager: React.FC = () => {
                     </option>
                   ))}
                 </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">
+                  Assigned Theme Palette (16 Presets)
+                </label>
+                <div className="flex items-center space-x-2">
+                  <span
+                    className="h-4 w-4 rounded-full shrink-0 shadow-sm border border-slate-700"
+                    style={{ backgroundColor: getThemeConfig(editTheme).accent }}
+                  />
+                  <select
+                    value={editTheme}
+                    onChange={(e) => setEditTheme(e.target.value as ThemeName)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-cyan-500 focus:outline-none"
+                  >
+                    {THEMES_LIST.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name} ({t.badge} · {t.category})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div>

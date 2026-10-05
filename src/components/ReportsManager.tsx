@@ -17,10 +17,12 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
+import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
 import { DashboardMetrics, EquipmentItem, TaskAssignment, User } from '../types';
 
 export const ReportsManager: React.FC = () => {
+  const { casActivities: liveCAS, tasks: liveTasks } = useRealtime();
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
   const [assignments, setAssignments] = useState<TaskAssignment[]>([]);
   const [equipmentList, setEquipmentList] = useState<EquipmentItem[]>([]);
@@ -190,7 +192,11 @@ export const ReportsManager: React.FC = () => {
       (eq.location && eq.location.toLowerCase().includes(eqSearch.toLowerCase())) ||
       eq.system.toLowerCase().includes(eqSearch.toLowerCase());
 
-    const matchesDiscipline = eqDiscipline === 'All' || eq.discipline === eqDiscipline;
+    const matchesDiscipline =
+      eqDiscipline === 'All' ||
+      (eqDiscipline === 'ICT'
+        ? (eq.discipline as string) === 'ICT' || (eq.discipline as string) === 'ICT & Life Safety' || (eq.discipline as string) === 'ELV'
+        : eq.discipline === eqDiscipline);
 
     if (!matchesSearch || !matchesDiscipline) return false;
 
@@ -264,16 +270,6 @@ export const ReportsManager: React.FC = () => {
               <Download className="h-3.5 w-3.5" />
               <span>Export Active Tab CSV</span>
             </button>
-
-            <a
-              href="/api/download-source-zip"
-              download="mep-commissioning-platform-full-source.zip"
-              className="flex items-center space-x-1.5 rounded-lg border border-cyan-500/50 bg-cyan-950/60 px-3.5 py-2 text-xs font-bold text-cyan-300 hover:bg-cyan-900/60 hover:text-white transition-all shadow-sm"
-              title="Download entire platform codebase in one .zip file for backups, local editing, or re-uploading"
-            >
-              <Download className="h-3.5 w-3.5 text-cyan-400" />
-              <span>Download Full Codebase (.zip)</span>
-            </a>
           </div>
         </div>
 
@@ -381,9 +377,7 @@ export const ReportsManager: React.FC = () => {
                   <option value="All">All Disciplines</option>
                   <option value="Mechanical">Mechanical</option>
                   <option value="Electrical">Electrical</option>
-                  <option value="ELV">ELV &amp; BMS</option>
-                  <option value="Plumbing">Plumbing</option>
-                  <option value="Fire Protection">Fire Protection</option>
+                  <option value="ICT">ICT</option>
                 </select>
 
                 <select
@@ -597,12 +591,17 @@ export const ReportsManager: React.FC = () => {
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
             {[
-              { code: 'ATP-01', title: 'IAT (Installation Acceptance)', count: 844, desc: 'Equipment static installation' },
-              { code: 'ATP-02', title: 'Pre-Cx Static Checks', count: 844, desc: 'Bumping, rotation, megger testing' },
-              { code: 'ATP-03', title: 'Cx Functional & TAB', count: 1200, desc: 'Performance & balancing (Cx + TAB)' },
-              { code: 'ATP-04', title: 'Interface Verification', count: 680, desc: 'Fire alarm & BMS interlocks' },
-              { code: 'ATP-05', title: 'Cause & Effect / IST', count: 652, desc: 'Black building / Integrated tests' },
+              { code: 'ATP-01', title: 'IAT (Installation Acceptance)', desc: 'Equipment static installation' },
+              { code: 'ATP-02', title: 'Pre-Cx Static Checks', desc: 'Bumping, rotation, megger testing' },
+              { code: 'ATP-03', title: 'Cx Functional & TAB', desc: 'Performance & balancing (Cx + TAB)' },
+              { code: 'ATP-04', title: 'Interface Verification', desc: 'Fire alarm & ICT interlocks' },
+              { code: 'ATP-05', title: 'Cause & Effect / IST', desc: 'Black building / Integrated tests' },
             ].map((atp) => {
+              const plannedCount =
+                (liveCAS || []).filter((c) => c.atpCode === atp.code).length ||
+                equipmentList.filter((e) => e.atpPhases?.includes(atp.code as any)).length ||
+                (metrics?.disciplineBreakdown?.reduce((acc, d) => acc + d.totalActivities, 0) ? Math.round(metrics.totalPlannedActivities / 5) : 0);
+
               const passCount = assignments.filter((a) => a.atpCode === atp.code && a.status === 'Completed–Pass').length;
               return (
                 <div
@@ -611,7 +610,7 @@ export const ReportsManager: React.FC = () => {
                 >
                   <div className="flex items-center justify-between">
                     <span className="font-mono text-sm font-bold text-cyan-400">{atp.code}</span>
-                    <span className="text-[10px] font-mono text-slate-500">Planned: {atp.count}</span>
+                    <span className="text-[10px] font-mono text-slate-400">Planned: {plannedCount}</span>
                   </div>
                   <div className="text-xs font-semibold text-slate-200">{atp.title}</div>
                   <div className="text-[11px] text-slate-400">{atp.desc}</div>

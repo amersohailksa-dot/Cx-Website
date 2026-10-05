@@ -216,16 +216,44 @@ apiRouter.delete('/cas-activities/:id', requireAuth, requireAdmin, (req: Request
   }
 });
 
-apiRouter.post('/cas-activities/import', requireAuth, requireAdmin, (req: Request, res: Response) => {
+apiRouter.post('/cas-activities/batch-delete', requireAuth, requireAdmin, async (req: Request, res: Response) => {
   const adminUser = (req as any).user;
-  const { activities } = req.body;
-
-  if (!Array.isArray(activities) || activities.length === 0) {
-    return res.status(400).json({ error: 'Activities must be a non-empty array' });
+  try {
+    const { ids, projectId, deleteAllForProject, discipline, atpCode } = req.body;
+    const result = await dbService.deleteCASActivitiesBatch(adminUser, { ids, projectId, deleteAllForProject, discipline, atpCode });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message });
   }
+});
 
-  const result = dbService.importCASActivities(adminUser, activities);
-  return res.json(result);
+apiRouter.post('/cas-activities/batch-update', requireAuth, requireAdmin, async (req: Request, res: Response) => {
+  const adminUser = (req as any).user;
+  try {
+    const { ids, updates } = req.body;
+    const result = await dbService.updateCASActivitiesBatch(adminUser, { ids, updates });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+apiRouter.post('/cas-activities/import', requireAuth, requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const adminUser = (req as any).user;
+    const { activities, projectId, replaceExisting } = req.body;
+
+    if (!Array.isArray(activities) || activities.length === 0) {
+      return res.status(400).json({ error: 'Activities must be a non-empty array' });
+    }
+
+    const targetProjectId = projectId || (req.query.projectId as string);
+    const result = await dbService.importCASActivities(adminUser, activities, targetProjectId, !!replaceExisting);
+    return res.json(result);
+  } catch (err: any) {
+    console.error('[API] Error importing CAS activities:', err);
+    return res.status(500).json({ error: err.message || 'Failed to import CAS activities' });
+  }
 });
 
 // ==========================================
@@ -478,49 +506,49 @@ apiRouter.get('/audit-log', requireAuth, requireAdmin, (req: Request, res: Respo
 });
 
 // ==========================================
-// Full Codebase Archive Download (.zip)
+// Persistent User & System Settings
 // ==========================================
-apiRouter.get('/download-source-zip', (req: Request, res: Response) => {
+apiRouter.get('/settings/user', requireAuth, (req: Request, res: Response) => {
+  const user = (req as any).user;
+  const settings = dbService.getUserSettings(user.id);
+  return res.json({ settings });
+});
+
+apiRouter.put('/settings/user', requireAuth, (req: Request, res: Response) => {
+  const user = (req as any).user;
   try {
-    const zipPath = path.resolve(process.cwd(), 'public', 'mep-commissioning-platform-full-source.zip');
-
-    // Always regenerate to ensure absolute latest updates are bundled
-    try {
-      execSync(
-        `python3 -c "
-import zipfile, os
-output_zip = '${zipPath}'
-exclude_dirs = {'node_modules', 'dist', '.git', '.data'}
-exclude_files = {'.DS_Store'}
-with zipfile.ZipFile(output_zip, 'w', zipfile.ZIP_DEFLATED) as zipf:
-    for root, dirs, files in os.walk('.'):
-        dirs[:] = [d for d in dirs if d not in exclude_dirs and not d.startswith('.')]
-        for file in files:
-            if file in exclude_files or file.endswith('.zip') or file.endswith('.tar.gz'):
-                continue
-            file_path = os.path.join(root, file)
-            arcname = os.path.relpath(file_path, '.')
-            zipf.write(file_path, arcname)
-"`,
-        { stdio: 'ignore' }
-      );
-    } catch (genErr) {
-      console.warn('Zip generation command notice:', genErr);
-    }
-
-    if (fs.existsSync(zipPath)) {
-      res.setHeader('Content-Type', 'application/zip');
-      res.setHeader(
-        'Content-Disposition',
-        'attachment; filename="mep-commissioning-platform-full-source.zip"'
-      );
-      return res.sendFile(zipPath);
-    } else {
-      return res.status(404).json({ error: 'Codebase ZIP archive could not be generated' });
-    }
+    const settings = dbService.updateUserSettings(user.id, req.body);
+    return res.json({ settings });
   } catch (err: any) {
-    console.error('Failed to serve source zip:', err);
-    return res.status(500).json({ error: 'Failed to generate codebase zip file' });
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+apiRouter.get('/settings/system', requireAuth, (req: Request, res: Response) => {
+  const settings = dbService.getSystemSettings();
+  return res.json({ settings });
+});
+
+apiRouter.put('/settings/system', requireAuth, requireAdmin, (req: Request, res: Response) => {
+  const adminUser = (req as any).user;
+  try {
+    const settings = dbService.updateSystemSettings(adminUser, req.body);
+    return res.json({ settings });
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// Admin: Reset All Assignments to Zero (Fresh State)
+// ==========================================
+apiRouter.post('/admin/reset-assignments', requireAuth, requireAdmin, (req: Request, res: Response) => {
+  const adminUser = (req as any).user;
+  try {
+    const result = dbService.resetAssignmentsToZero(adminUser);
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to reset assignments' });
   }
 });
 

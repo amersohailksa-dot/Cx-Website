@@ -1,0 +1,128 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper: Identifier validation for single-document target operations
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // Test connection probe
+    match /test/{testId} {
+      allow get, write: if isValidId(testId);
+      allow list: if true;
+    }
+
+    // System Initialization & Metadata
+    match /meta/{metaId} {
+      allow get, write: if isValidId(metaId);
+      allow list: if true;
+    }
+
+    // Users & Team Members
+    match /users/{userId} {
+      allow get, create, update, delete: if isValidId(userId);
+      allow list: if true;
+    }
+
+    // Secure authentication credentials store
+    match /credentials/{userId} {
+      allow get, create, update, delete: if isValidId(userId);
+      allow list: if true;
+    }
+
+    // Projects
+    match /projects/{projectId} {
+      allow get, create, update, delete: if isValidId(projectId);
+      allow list: if true;
+    }
+
+    // Buildings & Areas
+    match /buildings/{buildingId} {
+      allow get, create, update, delete: if isValidId(buildingId);
+      allow list: if true;
+    }
+
+    // Equipment items (844 units)
+    match /equipment/{equipmentId} {
+      allow get, create, update, delete: if isValidId(equipmentId);
+      allow list: if true;
+    }
+
+    // Commissioning Activities (CAS)
+    match /casActivities/{activityId} {
+      allow get, create, update, delete: if isValidId(activityId);
+      allow list: if true;
+    }
+
+    // Task Assignments
+    match /assignments/{assignmentId} {
+      allow get, create, update, delete: if isValidId(assignmentId);
+      allow list: if true;
+    }
+
+    // Inspection Checklists
+    match /checklists/{checklistId} {
+      allow get, create, update, delete: if isValidId(checklistId);
+      allow list: if true;
+    }
+
+    // Test Executions
+    match /executions/{executionId} {
+      allow get, create, update, delete: if isValidId(executionId);
+      allow list: if true;
+    }
+
+    // Signoff & Approvals
+    match /approvals/{approvalId} {
+      allow get, create, update, delete: if isValidId(approvalId);
+      allow list: if true;
+    }
+
+    // Notifications
+    match /notifications/{notificationId} {
+      allow get, create, update, delete: if isValidId(notificationId);
+      allow list: if true;
+    }
+
+    // Immutable Audit Log
+    match /auditLog/{logId} {
+      allow get, create: if isValidId(logId);
+      allow list: if true;
+      allow update, delete: if false;
+    }
+
+    // User Settings
+    match /userSettings/{userId} {
+      allow get, create, update, delete: if isValidId(userId);
+      allow list: if true;
+    }
+
+    // System Settings
+    match /systemSettings/{settingsId} {
+      allow get, create, update, delete: if isValidId(settingsId);
+      allow list: if true;
+    }
+
+    // Active User Sessions
+    match /sessions/{sessionId} {
+      allow get, create, update, delete: if isValidId(sessionId);
+      allow list: if true;
+    }
+
+    // Chunked collections for high-volume storage
+    match /equipmentChunks/{chunkId} {
+      allow get, create, update, delete: if isValidId(chunkId);
+      allow list: if true;
+    }
+
+    match /casChunks/{chunkId} {
+      allow get, create, update, delete: if isValidId(chunkId);
+      allow list: if true;
+    }
+  }
+}

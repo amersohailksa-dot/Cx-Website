@@ -1,30 +1,48 @@
 import {
   AdminApproval,
+  ATPCode,
   AuditLogEntry,
   CASActivity,
   Checklist,
   DashboardMetrics,
+  Discipline,
   EquipmentItem,
   NotificationItem,
   Project,
+  SystemSettings,
   TaskAssignment,
   TestExecution,
   User,
+  UserSettings,
 } from '../types';
 
 const TOKEN_KEY = 'mep_session_token';
 
 class ApiService {
   private getToken(): string | null {
-    return sessionStorage.getItem(TOKEN_KEY);
+    try {
+      return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY);
+    } catch {
+      return null;
+    }
   }
 
   public setToken(token: string) {
-    sessionStorage.setItem(TOKEN_KEY, token);
+    try {
+      sessionStorage.setItem(TOKEN_KEY, token);
+      localStorage.setItem(TOKEN_KEY, token);
+    } catch {
+      // ignore storage errors in restricted contexts
+    }
   }
 
   public clearToken() {
-    sessionStorage.removeItem(TOKEN_KEY);
+    try {
+      sessionStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(TOKEN_KEY);
+    } catch {
+      // ignore
+    }
   }
 
   private async request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
@@ -168,18 +186,53 @@ class ApiService {
     });
   }
 
-  public async importCASActivities(activities: any[]): Promise<{ addedCount: number; duplicateCount: number }> {
-    return this.request<{ addedCount: number; duplicateCount: number }>('/api/cas-activities/import', {
+  public async batchDeleteCASActivities(params: {
+    ids?: string[];
+    projectId?: string;
+    deleteAllForProject?: boolean;
+    discipline?: string;
+    atpCode?: string;
+  }): Promise<{ success: boolean; deletedCount: number; message: string }> {
+    return this.request<{ success: boolean; deletedCount: number; message: string }>('/api/cas-activities/batch-delete', {
       method: 'POST',
-      body: JSON.stringify({ activities }),
+      body: JSON.stringify(params),
+    });
+  }
+
+  public async batchUpdateCASActivities(params: {
+    ids: string[];
+    updates: {
+      discipline?: Discipline;
+      atpCode?: ATPCode;
+      system?: string;
+      buildingName?: string;
+      plannedStartDate?: string;
+      plannedFinishDate?: string;
+    };
+  }): Promise<{ success: boolean; updatedCount: number; message: string }> {
+    return this.request<{ success: boolean; updatedCount: number; message: string }>('/api/cas-activities/batch-update', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  }
+
+  public async importCASActivities(
+    activities: any[],
+    projectId?: string,
+    replaceExisting?: boolean
+  ): Promise<{ addedCount: number; duplicateCount: number; total?: number }> {
+    return this.request<{ addedCount: number; duplicateCount: number; total?: number }>('/api/cas-activities/import', {
+      method: 'POST',
+      body: JSON.stringify({ activities, projectId, replaceExisting }),
     });
   }
 
   // Assignments
-  public async getAssignments(params?: { status?: string; discipline?: string }): Promise<TaskAssignment[]> {
+  public async getAssignments(params?: { status?: string; discipline?: string; projectId?: string }): Promise<TaskAssignment[]> {
     const q = new URLSearchParams();
     if (params?.status) q.set('status', params.status);
     if (params?.discipline) q.set('discipline', params.discipline);
+    if (params?.projectId) q.set('projectId', params.projectId);
     return this.request<TaskAssignment[]>(`/api/assignments?${q.toString()}`);
   }
 
@@ -214,6 +267,12 @@ class ApiService {
   public async deleteAssignment(id: string): Promise<{ success: boolean; message: string }> {
     return this.request<{ success: boolean; message: string }>(`/api/assignments/${id}`, {
       method: 'DELETE',
+    });
+  }
+
+  public async resetAssignments(): Promise<{ success: boolean; message: string }> {
+    return this.request<{ success: boolean; message: string }>('/api/admin/reset-assignments', {
+      method: 'POST',
     });
   }
 
@@ -354,6 +413,33 @@ class ApiService {
   // Audit Log
   public async getAuditLog(limit = 100): Promise<AuditLogEntry[]> {
     return this.request<AuditLogEntry[]>(`/api/audit-log?limit=${limit}`);
+  }
+
+  // Persistent Settings
+  public async getUserSettings(): Promise<UserSettings> {
+    const res = await this.request<{ settings: UserSettings }>('/api/settings/user');
+    return res.settings;
+  }
+
+  public async updateUserSettings(settings: Partial<UserSettings>): Promise<UserSettings> {
+    const res = await this.request<{ settings: UserSettings }>('/api/settings/user', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    });
+    return res.settings;
+  }
+
+  public async getSystemSettings(): Promise<SystemSettings> {
+    const res = await this.request<{ settings: SystemSettings }>('/api/settings/system');
+    return res.settings;
+  }
+
+  public async updateSystemSettings(settings: Partial<SystemSettings>): Promise<SystemSettings> {
+    const res = await this.request<{ settings: SystemSettings }>('/api/settings/system', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    });
+    return res.settings;
   }
 }
 

@@ -18,6 +18,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
 import { DashboardMetrics, TaskAssignment } from '../types';
 
@@ -32,17 +33,46 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onOpenAssignModal,
   onSelectAssignmentForReview,
 }) => {
-  const { triggerRefresh } = useAuth();
+  const { triggerRefresh, selectedProjectId, projects } = useAuth();
+  const { tasks: liveTasks, metrics: liveMetrics, equipment: liveEquipment, realtimeConnected, lastSyncTime } = useRealtime();
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
   const [recentAssignments, setRecentAssignments] = useState<TaskAssignment[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
+
+  // Synchronize immediately when real-time snapshot fires
+  useEffect(() => {
+    if (liveTasks) {
+      const filtered =
+        selectedProjectId && selectedProjectId !== 'All'
+          ? liveTasks.filter((t) => t.projectId === selectedProjectId)
+          : liveTasks;
+      setRecentAssignments(filtered.slice(0, 8));
+      setLoading(false);
+    }
+  }, [liveTasks, selectedProjectId]);
+
+  useEffect(() => {
+    if (liveMetrics) {
+      setMetrics(liveMetrics);
+      setLoading(false);
+    }
+  }, [liveMetrics]);
 
   const loadData = async () => {
     try {
-      setLoading(true);
-      const [m, asgs] = await Promise.all([api.getDashboardMetrics(), api.getAssignments()]);
-      setMetrics(m);
-      setRecentAssignments(asgs.slice(0, 8));
+      if (!liveMetrics && !metrics) setLoading(true);
+      const [m, asgs] = await Promise.all([
+        api.getDashboardMetrics(selectedProjectId !== 'All' ? selectedProjectId : undefined),
+        api.getAssignments(),
+      ]);
+      if (!liveMetrics) setMetrics(m);
+      if (liveTasks.length === 0) {
+        const filtered =
+          selectedProjectId && selectedProjectId !== 'All'
+            ? asgs.filter((t) => t.projectId === selectedProjectId)
+            : asgs;
+        setRecentAssignments(filtered.slice(0, 8));
+      }
     } catch (err) {
       console.error('Failed to load dashboard metrics:', err);
     } finally {
@@ -52,53 +82,76 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   useEffect(() => {
     loadData();
-  }, [triggerRefresh]);
+  }, [triggerRefresh, selectedProjectId]);
 
-  if (loading && !metrics) {
-    return (
-      <div className="flex h-96 items-center justify-center">
-        <div className="flex flex-col items-center space-y-3">
-          <RefreshCw className="h-8 w-8 animate-spin text-cyan-400" />
-          <p className="text-xs text-slate-400 font-mono">Loading real-time commissioning metrics...</p>
-        </div>
-      </div>
-    );
-  }
+  const currentProjectName = projects.find((p) => p.id === selectedProjectId)?.name || (projects.length === 0 ? 'No Active Projects' : 'All Projects');
 
-  const m = metrics || {
-    totalProjects: 1,
-    totalPlannedActivities: 4220,
-    totalAssigned: 1,
-    totalInProgress: 1,
-    totalSubmittedForReview: 1,
-    totalApprovedPass: 1,
-    totalApprovedFail: 0,
-    totalPending: 4217,
-    totalRescheduled: 0,
-    totalRetestRequired: 1,
+  const m: DashboardMetrics = liveMetrics || metrics || {
+    totalProjects: projects.length,
+    totalPlannedActivities: 0,
+    totalAssigned: liveTasks.filter((a) => a.active !== false && a.status === 'Assigned').length,
+    totalInProgress: liveTasks.filter((a) => a.active !== false && a.status === 'In Progress').length,
+    totalSubmittedForReview: liveTasks.filter((a) => a.active !== false && a.status === 'Submitted for Review').length,
+    totalApprovedPass: liveTasks.filter((a) => a.status === 'Completed–Pass').length,
+    totalApprovedFail: liveTasks.filter((a) => a.status === 'Failed').length,
+    totalPending: 0,
+    totalRescheduled: liveTasks.filter((a) => a.status === 'Rescheduled').length,
+    totalRetestRequired: liveTasks.filter((a) => a.status === 'Retest Required').length,
     totalOverdue: 0,
-    totalCriticalHigh: 2,
-    todayTests: 3,
-    overallCompletionPercentage: 0.1,
-    disciplineBreakdown: [],
+    totalCriticalHigh: liveTasks.filter((a) => (a.priority === 'Critical' || a.priority === 'High') && a.status !== 'Completed–Pass').length,
+    todayTests: 0,
+    overallCompletionPercentage: 0,
+    disciplineBreakdown: [
+      { discipline: 'Mechanical', totalActivities: 0, assigned: 0, inProgress: 0, submitted: 0, approvedPass: 0, approvedFail: 0, completionPercentage: 0 },
+      { discipline: 'Electrical', totalActivities: 0, assigned: 0, inProgress: 0, submitted: 0, approvedPass: 0, approvedFail: 0, completionPercentage: 0 },
+      { discipline: 'ICT', totalActivities: 0, assigned: 0, inProgress: 0, submitted: 0, approvedPass: 0, approvedFail: 0, completionPercentage: 0 },
+    ],
   };
 
   return (
     <div className="space-y-6 pb-12">
+      {projects.length === 0 && (
+        <div className="rounded-2xl border border-cyan-500/30 bg-cyan-950/20 p-5 shadow-lg backdrop-blur-sm">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div>
+              <span className="inline-flex items-center rounded-md bg-cyan-500/20 px-2 py-0.5 text-xs font-mono font-bold text-cyan-300 border border-cyan-500/40">
+                ✨ Clean Zero Slate Initialized
+              </span>
+              <h3 className="mt-1.5 text-base font-bold text-white">No Projects Active Yet</h3>
+              <p className="text-xs text-slate-300 mt-0.5">
+                All mock and demo data have been completely removed. Initialize your scope by creating your project, then upload your CAS Master Schedule.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => onNavigate('projects')}
+                className="flex items-center space-x-1.5 rounded-lg bg-cyan-600 px-4 py-2 text-xs font-bold text-white shadow-md shadow-cyan-600/30 hover:bg-cyan-500 transition-colors"
+              >
+                <PlusCircle className="h-4 w-4" />
+                <span>Create First Project</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Top Welcome & Quick Actions Bar */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <div className="flex items-center space-x-2">
             <span className="inline-flex items-center rounded-md bg-cyan-950 px-2.5 py-0.5 text-xs font-semibold text-cyan-400 border border-cyan-800/40">
-              Project: KAFD (Single Facility Complex)
+              Project: {currentProjectName}
             </span>
-            <span className="text-xs text-slate-500 font-mono">Live Master Registry</span>
+            <span className="flex items-center space-x-1 rounded bg-emerald-950/60 px-2 py-0.5 text-[10px] font-mono text-emerald-300 border border-emerald-800/40">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+              <span>Firestore Live Snapshot Sync</span>
+            </span>
           </div>
           <h2 className="mt-1 text-xl font-bold text-white tracking-tight sm:text-2xl">
             Commissioning Command &amp; Approvals
           </h2>
           <p className="text-xs text-slate-400">
-            Real-time status of 844 equipment units and 4,200+ planned commissioning activities.
+            Real-time status of {liveEquipment?.length || 0} equipment units and {m.totalPlannedActivities.toLocaleString()} planned commissioning activities.
           </p>
         </div>
 
@@ -125,24 +178,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       </div>
 
-      {/* Primary KPI Metrics Grid */}
+      {/* Primary KPI Metrics Grid with Deep Linking */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-        {/* Planned CAS Activities */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm">
+        {/* Planned CAS Activities - Links to CAS Sheet */}
+        <div
+          onClick={() => onNavigate('cas')}
+          className="cursor-pointer rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm hover:border-cyan-500/50 hover:bg-slate-800/90 transition-all group"
+          title="Click to view CAS Master Schedule"
+        >
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-400">Planned CAS</span>
-            <FileSpreadsheet className="h-4 w-4 text-slate-400" />
+            <span className="text-xs font-medium text-slate-400 group-hover:text-cyan-300 transition-colors">Planned CAS</span>
+            <FileSpreadsheet className="h-4 w-4 text-slate-400 group-hover:text-cyan-400 transition-colors" />
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-white tracking-tight">
             {m.totalPlannedActivities.toLocaleString()}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500">Master baseline activities</div>
+          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500 group-hover:text-cyan-400 transition-colors">
+            <span>Master baseline sheet</span>
+            <ArrowUpRight className="h-3 w-3" />
+          </div>
         </div>
 
-        {/* Submitted for Review (Highlight) */}
+        {/* Submitted for Review - Links to Approvals */}
         <div
           onClick={() => onNavigate('review')}
-          className="cursor-pointer rounded-xl border border-amber-500/30 bg-amber-950/20 p-4 shadow-sm hover:border-amber-500/60 transition-all group"
+          className="cursor-pointer rounded-xl border border-amber-500/30 bg-amber-950/20 p-4 shadow-sm hover:border-amber-500/60 hover:bg-amber-950/40 transition-all group"
+          title="Click to review pending test submissions"
         >
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-amber-400">Submitted for Review</span>
@@ -151,53 +212,78 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="mt-2 text-2xl font-bold font-mono text-amber-300 tracking-tight">
             {m.totalSubmittedForReview}
           </div>
-          <div className="mt-1 flex items-center space-x-1 text-[11px] text-amber-400/80">
-            <span>Awaiting Amersohail review</span>
+          <div className="mt-1 flex items-center justify-between text-[11px] text-amber-400/80 group-hover:text-amber-300">
+            <span>Awaiting review</span>
             <ArrowUpRight className="h-3 w-3" />
           </div>
         </div>
 
-        {/* In Progress */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm">
+        {/* In Progress - Links to Task Queue */}
+        <div
+          onClick={() => onNavigate('assign')}
+          className="cursor-pointer rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm hover:border-cyan-500/50 hover:bg-slate-800/90 transition-all group"
+          title="Click to view tasks currently in progress"
+        >
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-400">In Progress</span>
-            <Clock className="h-4 w-4 text-cyan-400" />
+            <span className="text-xs font-medium text-slate-400 group-hover:text-cyan-300 transition-colors">In Progress</span>
+            <Clock className="h-4 w-4 text-cyan-400 group-hover:scale-110 transition-transform" />
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-cyan-300 tracking-tight">
             {m.totalInProgress}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500">Under site execution</div>
+          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500 group-hover:text-cyan-400 transition-colors">
+            <span>Active site execution</span>
+            <ArrowUpRight className="h-3 w-3" />
+          </div>
         </div>
 
-        {/* Approved Pass */}
-        <div className="rounded-xl border border-emerald-950/60 bg-emerald-950/20 p-4 shadow-sm border-l-2 border-l-emerald-500">
+        {/* Approved Pass - Links to Equipment Dictionary */}
+        <div
+          onClick={() => onNavigate('equipment')}
+          className="cursor-pointer rounded-xl border border-emerald-950/60 bg-emerald-950/20 p-4 shadow-sm border-l-2 border-l-emerald-500 hover:border-emerald-500/60 hover:bg-emerald-950/40 transition-all group"
+          title="Click to view completed equipment units"
+        >
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-emerald-400">Approved Pass</span>
-            <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+            <CheckCircle2 className="h-4 w-4 text-emerald-400 group-hover:scale-110 transition-transform" />
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-emerald-300 tracking-tight">
             {m.totalApprovedPass}
           </div>
-          <div className="mt-1 text-[11px] text-emerald-500/80">Official signed-off</div>
+          <div className="mt-1 flex items-center justify-between text-[11px] text-emerald-500/80 group-hover:text-emerald-400">
+            <span>Official signed-off</span>
+            <ArrowUpRight className="h-3 w-3" />
+          </div>
         </div>
 
-        {/* Retest / Failed */}
-        <div className="rounded-xl border border-red-950/60 bg-red-950/20 p-4 shadow-sm border-l-2 border-l-red-500">
+        {/* Retest / Failed - Links to Task Queue */}
+        <div
+          onClick={() => onNavigate('assign')}
+          className="cursor-pointer rounded-xl border border-red-950/60 bg-red-950/20 p-4 shadow-sm border-l-2 border-l-red-500 hover:border-red-500/60 hover:bg-red-950/40 transition-all group"
+          title="Click to view items requiring re-testing"
+        >
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-red-400">Retests &amp; Failed</span>
-            <AlertCircle className="h-4 w-4 text-red-400" />
+            <AlertCircle className="h-4 w-4 text-red-400 group-hover:scale-110 transition-transform" />
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-red-300 tracking-tight">
             {m.totalRetestRequired + m.totalApprovedFail}
           </div>
-          <div className="mt-1 text-[11px] text-red-400/80">Action required</div>
+          <div className="mt-1 flex items-center justify-between text-[11px] text-red-400/80 group-hover:text-red-300">
+            <span>Action required</span>
+            <ArrowUpRight className="h-3 w-3" />
+          </div>
         </div>
 
-        {/* Overall Completion */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm">
+        {/* Overall Completion - Links to Equipment Dictionary Real-Time Progress */}
+        <div
+          onClick={() => onNavigate('equipment')}
+          className="cursor-pointer rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm hover:border-cyan-500/50 hover:bg-slate-800/90 transition-all group"
+          title="Click to view real-time equipment progress dictionary"
+        >
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-400">Overall T&amp;C Progress</span>
-            <TrendingUp className="h-4 w-4 text-emerald-400" />
+            <span className="text-xs font-medium text-slate-400 group-hover:text-cyan-300 transition-colors">Overall T&amp;C Progress</span>
+            <TrendingUp className="h-4 w-4 text-emerald-400 group-hover:scale-110 transition-transform" />
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-white tracking-tight">
             {m.overallCompletionPercentage}%
@@ -208,26 +294,58 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               style={{ width: `${Math.max(m.overallCompletionPercentage, 3)}%` }}
             ></div>
           </div>
+          <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500 group-hover:text-cyan-400 transition-colors">
+            <span>Live Dictionary</span>
+            <ArrowUpRight className="h-2.5 w-2.5" />
+          </div>
         </div>
       </div>
 
-      {/* Secondary Operational Counts Strip */}
+      {/* Secondary Operational Counts Strip with Deep Links */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3.5 py-2.5">
-          <div className="text-xs text-slate-400">Today's Tests Scheduled</div>
-          <div className="font-mono text-sm font-bold text-white">{m.todayTests}</div>
+        <div
+          onClick={() => onNavigate('schedule')}
+          className="cursor-pointer flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3.5 py-2.5 hover:border-cyan-500/50 hover:bg-slate-800/80 transition-all group"
+          title="Click to view Scheduled Tests in Calendar"
+        >
+          <div className="text-xs text-slate-400 group-hover:text-cyan-300 transition-colors">Today's Tests Scheduled</div>
+          <div className="flex items-center space-x-1">
+            <span className="font-mono text-sm font-bold text-white">{m.todayTests}</span>
+            <ArrowUpRight className="h-3 w-3 text-slate-500 group-hover:text-cyan-400 opacity-0 group-hover:opacity-100 transition-opacity" />
+          </div>
         </div>
-        <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3.5 py-2.5">
-          <div className="text-xs text-slate-400">Critical / High Priority</div>
-          <div className="font-mono text-sm font-bold text-amber-400">{m.totalCriticalHigh}</div>
+        <div
+          onClick={() => onNavigate('assign')}
+          className="cursor-pointer flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3.5 py-2.5 hover:border-amber-500/50 hover:bg-slate-800/80 transition-all group"
+          title="Click to view Critical/High priority tests"
+        >
+          <div className="text-xs text-slate-400 group-hover:text-amber-300 transition-colors">Critical / High Priority</div>
+          <div className="flex items-center space-x-1">
+            <span className="font-mono text-sm font-bold text-amber-400">{m.totalCriticalHigh}</span>
+            <ArrowUpRight className="h-3 w-3 text-slate-500 group-hover:text-amber-400 opacity-0 group-hover:opacity-100 transition-opacity" />
+          </div>
         </div>
-        <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3.5 py-2.5">
-          <div className="text-xs text-slate-400">Overdue Tests</div>
-          <div className="font-mono text-sm font-bold text-red-400">{m.totalOverdue}</div>
+        <div
+          onClick={() => onNavigate('assign')}
+          className="cursor-pointer flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3.5 py-2.5 hover:border-red-500/50 hover:bg-slate-800/80 transition-all group"
+          title="Click to view Overdue tests"
+        >
+          <div className="text-xs text-slate-400 group-hover:text-red-300 transition-colors">Overdue Tests</div>
+          <div className="flex items-center space-x-1">
+            <span className="font-mono text-sm font-bold text-red-400">{m.totalOverdue}</span>
+            <ArrowUpRight className="h-3 w-3 text-slate-500 group-hover:text-red-400 opacity-0 group-hover:opacity-100 transition-opacity" />
+          </div>
         </div>
-        <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3.5 py-2.5">
-          <div className="text-xs text-slate-400">Pending Baseline</div>
-          <div className="font-mono text-sm font-bold text-slate-300">{m.totalPending.toLocaleString()}</div>
+        <div
+          onClick={() => onNavigate('cas')}
+          className="cursor-pointer flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3.5 py-2.5 hover:border-cyan-500/50 hover:bg-slate-800/80 transition-all group"
+          title="Click to view Pending Baseline activities"
+        >
+          <div className="text-xs text-slate-400 group-hover:text-cyan-300 transition-colors">Pending Baseline</div>
+          <div className="flex items-center space-x-1">
+            <span className="font-mono text-sm font-bold text-slate-300">{m.totalPending.toLocaleString()}</span>
+            <ArrowUpRight className="h-3 w-3 text-slate-500 group-hover:text-cyan-400 opacity-0 group-hover:opacity-100 transition-opacity" />
+          </div>
         </div>
       </div>
 
@@ -266,7 +384,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </thead>
             <tbody className="divide-y divide-slate-800/60">
               {m.disciplineBreakdown.map((row) => (
-                <tr key={row.discipline} className="hover:bg-slate-800/40 transition-colors">
+                <tr
+                  key={row.discipline}
+                  onClick={() => onNavigate('cas')}
+                  className="cursor-pointer hover:bg-slate-800/60 transition-colors group"
+                  title={`Click to view ${row.discipline} activities in CAS Master Schedule`}
+                >
                   <td className="py-3 font-semibold text-slate-200">
                     <div className="flex items-center space-x-2">
                       <span
@@ -278,7 +401,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             : 'bg-emerald-400'
                         }`}
                       ></span>
-                      <span>{row.discipline}</span>
+                      <span className="group-hover:text-cyan-400 transition-colors font-bold">{row.discipline}</span>
+                      <ArrowUpRight className="h-3 w-3 text-cyan-400 opacity-0 group-hover:opacity-100 transition-opacity" />
                     </div>
                   </td>
                   <td className="py-3 font-mono text-slate-300">{row.totalActivities.toLocaleString()}</td>
@@ -315,7 +439,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div>
             <h3 className="text-sm font-semibold text-white">Active Test Execution Queue</h3>
             <p className="text-xs text-slate-400">
-              Live status of site tests, field submissions, and pending approvals.
+              Live status of site tests, field submissions, and pending approvals. Click any item to view details.
             </p>
           </div>
           <button
@@ -334,15 +458,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             recentAssignments.map((asg) => (
               <div
                 key={asg.id}
-                className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between hover:bg-slate-800/30 px-2 rounded-lg transition-colors"
+                onClick={() => onSelectAssignmentForReview(asg.id)}
+                className="cursor-pointer flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between hover:bg-slate-800/50 px-2 rounded-lg transition-colors group"
+                title="Click to open execution details"
               >
                 <div className="flex items-start space-x-3">
-                  <div className="mt-1 flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800 text-slate-300 font-mono text-xs font-bold">
+                  <div className="mt-1 flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800 text-slate-300 font-mono text-xs font-bold group-hover:bg-cyan-500/20 group-hover:text-cyan-300 transition-colors">
                     {asg.atpCode.replace('ATP-', '')}
                   </div>
                   <div>
                     <div className="flex items-center space-x-2">
-                      <span className="font-mono text-xs font-bold text-white">{asg.equipmentTag}</span>
+                      <span className="font-mono text-xs font-bold text-white group-hover:text-cyan-300 transition-colors">{asg.equipmentTag}</span>
                       <span className="text-slate-500">•</span>
                       <span className="text-xs text-slate-300">{asg.equipmentName}</span>
                       <span className="rounded bg-slate-800 px-1.5 py-0.2 text-[10px] font-mono text-cyan-400">
@@ -376,7 +502,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                   {asg.status === 'Submitted for Review' ? (
                     <button
-                      onClick={() => onSelectAssignmentForReview(asg.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectAssignmentForReview(asg.id);
+                      }}
                       className="rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-bold text-slate-950 hover:bg-amber-400 transition-all flex items-center space-x-1 shadow-sm"
                     >
                       <FileCheck2 className="h-3.5 w-3.5" />
@@ -384,7 +513,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </button>
                   ) : (
                     <button
-                      onClick={() => onSelectAssignmentForReview(asg.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectAssignmentForReview(asg.id);
+                      }}
                       className="rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-xs text-slate-300 hover:bg-slate-700 transition-all flex items-center space-x-1"
                     >
                       <Eye className="h-3.5 w-3.5" />

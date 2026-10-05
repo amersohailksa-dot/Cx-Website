@@ -11,6 +11,7 @@ import {
   User,
   Wrench,
 } from 'lucide-react';
+import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
 import { TaskAssignment } from '../types';
 
@@ -19,16 +20,25 @@ interface ScheduleCalendarProps {
 }
 
 export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({ onSelectAssignment }) => {
+  const { tasks: liveTasks } = useRealtime();
   const [viewMode, setViewMode] = useState<'month' | 'week' | 'day'>('month');
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
   const [assignments, setAssignments] = useState<TaskAssignment[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
+
+  // Sync immediately with real-time tasks
+  useEffect(() => {
+    if (liveTasks && liveTasks.length > 0) {
+      setAssignments(liveTasks);
+      setLoading(false);
+    }
+  }, [liveTasks]);
 
   const loadAssignments = async () => {
     try {
-      setLoading(true);
+      if (liveTasks.length === 0) setLoading(true);
       const data = await api.getAssignments();
-      setAssignments(data);
+      if (liveTasks.length === 0) setAssignments(data);
     } catch (err) {
       console.error('Failed to load assignments for calendar:', err);
     } finally {

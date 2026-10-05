@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { api } from '../services/api';
 import { NotificationItem, Project, User } from '../types';
+import { applyCompactMode, applyTheme } from '../utils/theme';
 
 interface AuthContextType {
   user: User | null;
@@ -32,12 +33,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [triggerRefresh, setTriggerRefresh] = useState<number>(0);
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectIdState] = useState<string>(() => {
-    return localStorage.getItem('mep_active_project') || 'prj-01';
+    const saved = localStorage.getItem('mep_active_project');
+    return (saved && saved !== 'All') ? saved : '';
   });
 
   const setSelectedProjectId = (id: string) => {
-    setSelectedProjectIdState(id);
-    localStorage.setItem('mep_active_project', id);
+    const targetId = (!id || id === 'All') ? '' : id;
+    setSelectedProjectIdState(targetId);
+    if (targetId) {
+      localStorage.setItem('mep_active_project', targetId);
+    } else {
+      localStorage.removeItem('mep_active_project');
+    }
     broadcastRefresh();
   };
 
@@ -49,6 +56,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const list = await api.getProjects();
       setProjects(list);
+      if (list.length > 0) {
+        setSelectedProjectIdState((curr) => {
+          if (!curr || !list.some((p) => p.id === curr)) {
+            localStorage.setItem('mep_active_project', list[0].id);
+            return list[0].id;
+          }
+          return curr;
+        });
+      } else {
+        setSelectedProjectIdState('');
+        localStorage.removeItem('mep_active_project');
+      }
     } catch (err: any) {
       if (err.message?.includes('Authentication required') || err.message?.includes('Session expired')) {
         return;
@@ -68,9 +87,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const res = await api.getMe();
         if (res && res.user) {
           setUser(res.user);
-          if (res.user.role !== 'admin' && res.user.projectIds && res.user.projectIds.length > 0) {
+          const savedActive = localStorage.getItem('mep_active_project');
+          if (savedActive) {
+            setSelectedProjectIdState(savedActive);
+          } else if (res.user.role !== 'admin' && res.user.projectIds && res.user.projectIds.length > 0) {
             setSelectedProjectIdState(res.user.projectIds[0]);
           }
+          if (res.user.theme) {
+            applyTheme(res.user.theme);
+          }
+          // Load and apply user's saved preferences from Firestore/backend
+          api.getUserSettings().then((settings) => {
+            if (settings?.theme) applyTheme(settings.theme);
+            if (settings?.compactMode !== undefined) applyCompactMode(settings.compactMode);
+            if (settings?.defaultProjectId && !savedActive) {
+              setSelectedProjectIdState(settings.defaultProjectId);
+            }
+          }).catch(() => {});
         } else {
           setUser(null);
         }
@@ -144,6 +177,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const login = async (identifier: string, pass: string) => {
     const res = await api.login(identifier, pass);
     setUser(res.user);
+    if (res.user?.theme) {
+      applyTheme(res.user.theme);
+    }
+    try {
+      const settings = await api.getUserSettings();
+      if (settings?.theme) applyTheme(settings.theme);
+      if (settings?.compactMode !== undefined) applyCompactMode(settings.compactMode);
+      if (settings && settings.defaultProjectId) {
+        setSelectedProjectIdState(settings.defaultProjectId);
+        localStorage.setItem('mep_active_project', settings.defaultProjectId);
+      }
+    } catch (settingsErr) {
+      console.warn('Notice loading user settings on login:', settingsErr);
+    }
     broadcastRefresh();
   };
 
@@ -155,6 +202,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } finally {
       setUser(null);
       setNotifications([]);
+      api.clearToken();
     }
   };
 

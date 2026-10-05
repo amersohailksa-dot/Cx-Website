@@ -1,6 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
+  ArrowDownUp,
+  BarChart2,
   Calendar,
   CheckCircle2,
   Clock,
@@ -12,11 +15,14 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Wrench,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
 import { CASActivity, Discipline, EquipmentItem, TaskAssignment } from '../types';
 
@@ -26,13 +32,25 @@ interface EquipmentViewerProps {
 
 export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipment }) => {
   const { selectedProjectId, projects, triggerRefresh } = useAuth();
+  const {
+    equipment: liveEquipment,
+    tasks: liveTasks,
+    casActivities: liveCAS,
+    realtimeConnected,
+    lastSyncTime,
+  } = useRealtime();
+
   const [equipmentList, setEquipmentList] = useState<EquipmentItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Filters & Search
   const [search, setSearch] = useState('');
   const [disciplineFilter, setDisciplineFilter] = useState<string>('All');
   const [systemFilter, setSystemFilter] = useState<string>('All');
   const [statusFilter, setStatusFilter] = useState<string>('All');
+  const [progressFilter, setProgressFilter] = useState<string>('All'); // 'All' | 'zero' | 'in_progress' | 'completed'
+  const [sortBy, setSortBy] = useState<string>('tag'); // 'tag' | 'progress_desc' | 'progress_asc' | 'discipline'
   const [displayLimit, setDisplayLimit] = useState<number>(100);
 
   // Selected Equipment Drawer
@@ -45,8 +63,8 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
   const [loadingDrawer, setLoadingDrawer] = useState(false);
 
   const activeProject = projects.find((p) => p.id === selectedProjectId) || {
-    id: selectedProjectId,
-    name: selectedProjectId === 'prj-02' ? 'Riyadh Metro Line 3 Depot' : selectedProjectId === 'prj-03' ? 'Red Sea Luxury Resort' : 'KAFD',
+    id: selectedProjectId || '',
+    name: projects.length === 0 ? 'No Active Projects' : 'All Projects',
   };
 
   const loadEquipment = async () => {
@@ -71,6 +89,209 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
     loadEquipment();
   }, [selectedProjectId, disciplineFilter, search, triggerRefresh]);
 
+  // Synchronize base list when liveEquipment arrives (unconditional to sync empty array)
+  useEffect(() => {
+    if (liveEquipment) {
+      setEquipmentList(liveEquipment);
+      setLoading(false);
+    }
+  }, [liveEquipment]);
+
+  // Helper to normalize discipline strings dynamically from CAS sheet
+  const normalizeDiscipline = (disc?: string): 'Mechanical' | 'Electrical' | 'ICT' => {
+    if (!disc) return 'Mechanical';
+    const d = disc.toLowerCase();
+    if (d.includes('mech') || d.includes('hvac') || d.includes('plumb') || d.includes('drain')) return 'Mechanical';
+    if (d.includes('elec') || d.includes('power') || d.includes('switch') || d.includes('light')) return 'Electrical';
+    if (
+      d.includes('ict') ||
+      d.includes('life') ||
+      d.includes('safety') ||
+      d.includes('fire') ||
+      d.includes('elv') ||
+      d.includes('bms') ||
+      d.includes('telecom') ||
+      d.includes('network') ||
+      d.includes('cctv')
+    ) {
+      return 'ICT';
+    }
+    return 'Mechanical';
+  };
+
+  // Real-time enrichment: dynamically recalculate progress % and phase statuses from live Firestore tasks and CAS
+  const enrichedEquipment = useMemo(() => {
+    const rawList = liveEquipment || equipmentList;
+    const projFiltered =
+      selectedProjectId && selectedProjectId !== 'All'
+        ? rawList.filter((e) => e.projectId === selectedProjectId)
+        : rawList;
+
+    // Deduplicate equipment strictly by unique equipment tag so each unit is counted exactly once
+    const dedupedList: EquipmentItem[] = [];
+    const seenKeys = new Set<string>();
+    for (const item of projFiltered) {
+      const tagKey = (item.tag || '').trim().toUpperCase();
+      const key = tagKey || item.id;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        dedupedList.push(item);
+      }
+    }
+
+    return dedupedList.map((eq) => {
+      const phases =
+        eq.atpPhases && eq.atpPhases.length > 0
+          ? eq.atpPhases
+          : ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'];
+      const totalPhases = phases.length;
+
+      // Real-time task assignments for this equipment (isolated to project, non-cancelled)
+      const eqTag = (eq.tag || '').trim().toUpperCase();
+      const eqTasks = (liveTasks || []).filter(
+        (t) =>
+          (!eq.projectId || !t.projectId || t.projectId === eq.projectId) &&
+          (t.equipmentId === eq.id || (t.equipmentTag || '').trim().toUpperCase() === eqTag) &&
+          t.status !== 'Cancelled'
+      );
+
+      // Real-time CAS activities for this equipment (isolated to project)
+      const eqCAS = (liveCAS || []).filter(
+        (c) =>
+          (!eq.projectId || !c.projectId || c.projectId === eq.projectId) &&
+          (c.equipmentId === eq.id || (c.equipmentTag || '').trim().toUpperCase() === eqTag)
+      );
+
+      const atpStatusMap: Record<string, 'Passed' | 'Failed' | 'Testing' | 'Assigned' | 'Planned'> = {};
+      let passedCount = 0;
+
+      for (const p of phases) {
+        const matchingTasks = eqTasks.filter((t) => t.atpCode === p);
+        const matchingCAS = eqCAS.filter((c) => c.atpCode === p);
+
+        const hasPassedTask = matchingTasks.some(
+          (t) =>
+            ['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed', 'Completed'].includes(t.status) ||
+            ((t as any).adminApproval && ['Approve–Pass', 'Approved', 'Pass'].includes((t as any).adminApproval.decision))
+        );
+        const hasPassedCAS = matchingCAS.some((c) =>
+          ['Approved Pass', 'Completed–Pass', 'Completed - Pass', 'Passed', 'Completed'].includes(c.status)
+        );
+
+        const hasFailedTask = matchingTasks.some(
+          (t) =>
+            ['Failed', 'Returned for Correction', 'Approve–Fail'].includes(t.status) ||
+            ((t as any).adminApproval && ['Approve–Fail', 'Failed'].includes((t as any).adminApproval.decision))
+        );
+        const hasFailedCAS = matchingCAS.some((c) => ['Approved Fail', 'Failed'].includes(c.status));
+
+        const hasTestingTask = matchingTasks.some((t) =>
+          ['In Progress', 'Submitted for Review', 'Testing'].includes(t.status)
+        );
+        const hasTestingCAS = matchingCAS.some((c) => ['In Progress', 'Submitted'].includes(c.status));
+
+        const hasAssignedTask = matchingTasks.some((t) => ['Assigned', 'Accepted'].includes(t.status));
+        const hasAssignedCAS = matchingCAS.some((c) => c.status === 'Assigned');
+
+        if (hasPassedTask || hasPassedCAS) {
+          atpStatusMap[p] = 'Passed';
+          passedCount++;
+        } else if (hasFailedTask || hasFailedCAS) {
+          atpStatusMap[p] = 'Failed';
+        } else if (hasTestingTask || hasTestingCAS) {
+          atpStatusMap[p] = 'Testing';
+        } else if (hasAssignedTask || hasAssignedCAS) {
+          atpStatusMap[p] = 'Assigned';
+        } else {
+          // If task was removed or cancelled and no active testing exists, strictly Planned!
+          atpStatusMap[p] = 'Planned';
+        }
+      }
+
+      // Dynamic real-time progress percentage (0 to 100%)
+      const progressPercent = totalPhases > 0 ? Math.round((passedCount / totalPhases) * 100) : 0;
+
+      let currentStatus: 'Planned' | 'Assigned' | 'Testing' | 'Passed' | 'Failed' = 'Planned';
+      if (Object.values(atpStatusMap).includes('Failed')) {
+        currentStatus = 'Failed';
+      } else if (Object.values(atpStatusMap).includes('Testing')) {
+        currentStatus = 'Testing';
+      } else if (passedCount > 0 && passedCount === totalPhases) {
+        currentStatus = 'Passed';
+      } else if (passedCount > 0) {
+        currentStatus = 'Testing';
+      } else if (Object.values(atpStatusMap).includes('Assigned')) {
+        currentStatus = 'Assigned';
+      } else {
+        currentStatus = 'Planned';
+      }
+
+      return {
+        ...eq,
+        atpPhases: phases,
+        atpStatusMap,
+        passedPhases: passedCount,
+        totalPhases,
+        progressPercent,
+        status: currentStatus,
+      };
+    });
+  }, [liveEquipment, equipmentList, liveTasks, liveCAS, selectedProjectId]);
+
+  // High-Level Real-Time Progress Metrics
+  const metrics = useMemo(() => {
+    const total = enrichedEquipment.length;
+    const passed = enrichedEquipment.filter(
+      (e) => e.status === 'Passed' || e.progressPercent === 100
+    ).length;
+    const testing = enrichedEquipment.filter(
+      (e) => e.status === 'Testing' && e.progressPercent < 100
+    ).length;
+    const failed = enrichedEquipment.filter((e) => e.status === 'Failed').length;
+    const freshPlanned = enrichedEquipment.filter(
+      (e) => e.status === 'Planned' && e.progressPercent === 0
+    ).length;
+
+    // Total ATP milestones across scope
+    const totalAllPhases = enrichedEquipment.reduce((acc, e) => acc + (e.totalPhases || 5), 0);
+    const totalPassedPhases = enrichedEquipment.reduce((acc, e) => acc + (e.passedPhases || 0), 0);
+    const overallProgressPercent =
+      totalAllPhases > 0 ? Math.round((totalPassedPhases / totalAllPhases) * 100) : 0;
+
+    // Discipline breakdowns
+    const mech = enrichedEquipment.filter((e) => normalizeDiscipline(e.discipline) === 'Mechanical');
+    const mechPassed = mech.reduce((acc, e) => acc + (e.passedPhases || 0), 0);
+    const mechTotal = mech.reduce((acc, e) => acc + (e.totalPhases || 5), 0);
+    const mechPercent = mechTotal > 0 ? Math.round((mechPassed / mechTotal) * 100) : 0;
+
+    const elec = enrichedEquipment.filter((e) => normalizeDiscipline(e.discipline) === 'Electrical');
+    const elecPassed = elec.reduce((acc, e) => acc + (e.passedPhases || 0), 0);
+    const elecTotal = elec.reduce((acc, e) => acc + (e.totalPhases || 5), 0);
+    const elecPercent = elecTotal > 0 ? Math.round((elecPassed / elecTotal) * 100) : 0;
+
+    const ict = enrichedEquipment.filter((e) => normalizeDiscipline(e.discipline) === 'ICT');
+    const ictPassed = ict.reduce((acc, e) => acc + (e.passedPhases || 0), 0);
+    const ictTotal = ict.reduce((acc, e) => acc + (e.totalPhases || 5), 0);
+    const ictPercent = ictTotal > 0 ? Math.round((ictPassed / ictTotal) * 100) : 0;
+
+    return {
+      total,
+      passed,
+      testing,
+      failed,
+      freshPlanned,
+      totalAllPhases,
+      totalPassedPhases,
+      overallProgressPercent,
+      mech: { count: mech.length, percent: mechPercent, passed: mechPassed, total: mechTotal },
+      elec: { count: elec.length, percent: elecPercent, passed: elecPassed, total: elecTotal },
+      ict: { count: ict.length, percent: ictPercent, passed: ictPassed, total: ictTotal },
+    };
+  }, [enrichedEquipment]);
+
+  // Unique systems for filtering
+  const systems = Array.from(new Set(enrichedEquipment.map((e) => e.system))).filter(Boolean);
+
   const handleDisciplineChange = (d: string) => {
     setDisciplineFilter(d);
     setSystemFilter('All');
@@ -82,6 +303,19 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
     try {
       setLoadingDrawer(true);
       const res = await api.getEquipmentDetails(eqId);
+
+      // Enforce the latest live enriched progress onto the drawer item
+      const liveItem = enrichedEquipment.find((e) => e.id === eqId);
+      if (liveItem && res) {
+        res.equipment = {
+          ...res.equipment,
+          progressPercent: liveItem.progressPercent,
+          passedPhases: liveItem.passedPhases,
+          totalPhases: liveItem.totalPhases,
+          status: liveItem.status,
+          atpStatusMap: liveItem.atpStatusMap,
+        };
+      }
       setSelectedDetails(res);
     } catch (err) {
       console.error('Failed to load equipment details:', err);
@@ -95,71 +329,229 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
     setSelectedDetails(null);
   };
 
-  // Unique systems for filtering
-  const systems = Array.from(new Set(equipmentList.map((e) => e.system)));
-
-  const filteredEquipment = equipmentList.filter((e) => {
-    if (systemFilter !== 'All' && e.system !== systemFilter) return false;
-    if (statusFilter !== 'All' && e.status !== statusFilter) return false;
-    return true;
-  });
+  // Filtered and Sorted Equipment
+  const filteredEquipment = useMemo(() => {
+    return enrichedEquipment
+      .filter((e) => {
+        if (disciplineFilter !== 'All' && normalizeDiscipline(e.discipline) !== disciplineFilter) return false;
+        if (systemFilter !== 'All' && e.system !== systemFilter) return false;
+        if (statusFilter !== 'All' && e.status !== statusFilter) return false;
+        if (progressFilter === 'zero' && e.progressPercent !== 0) return false;
+        if (progressFilter === 'in_progress' && (e.progressPercent === 0 || e.progressPercent === 100))
+          return false;
+        if (progressFilter === 'completed' && e.progressPercent !== 100) return false;
+        if (search.trim()) {
+          const s = search.toLowerCase();
+          return (
+            e.tag.toLowerCase().includes(s) ||
+            e.name.toLowerCase().includes(s) ||
+            (e.buildingName || '').toLowerCase().includes(s)
+          );
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (sortBy === 'progress_desc') return b.progressPercent - a.progressPercent;
+        if (sortBy === 'progress_asc') return a.progressPercent - b.progressPercent;
+        if (sortBy === 'discipline') return a.discipline.localeCompare(b.discipline);
+        return a.tag.localeCompare(b.tag);
+      });
+  }, [enrichedEquipment, disciplineFilter, systemFilter, statusFilter, progressFilter, search, sortBy]);
 
   return (
-    <div className="space-y-4 pb-16">
-      {/* Header & Filter Bar */}
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 shadow-sm">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+    <div className="space-y-5 pb-16">
+      {/* ========================================================= */}
+      {/* REAL-TIME PROGRESS OVERVIEW & KPI DASHBOARD BANNER */}
+      {/* ========================================================= */}
+      <div className="rounded-2xl border border-slate-800 bg-gradient-to-br from-slate-900 via-slate-900/95 to-slate-950 p-5 shadow-xl">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <div className="flex items-center space-x-2">
-              <span className="font-mono text-xs font-bold text-cyan-400 uppercase">Master Equipment Dictionary</span>
-              <span className="rounded bg-cyan-950 px-2 py-0.5 font-mono text-[10px] text-cyan-300 border border-cyan-800/40">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-xs font-bold text-cyan-400 uppercase tracking-wider">
+                Equipment Dictionary
+              </span>
+              <span className="rounded bg-cyan-950/80 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300 border border-cyan-800/40">
                 {activeProject.name}
               </span>
-              <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-300">
-                {equipmentList.length} Units in Scope
+              <span className="rounded bg-slate-800/90 px-2 py-0.5 font-mono text-[10px] text-slate-300">
+                {metrics.total} Units in Scope
               </span>
+              <div className="flex items-center space-x-1.5 rounded-full bg-emerald-950/60 border border-emerald-500/40 px-2.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                </span>
+                <span>Live Real-Time Sync</span>
+              </div>
             </div>
-            <h2 className="text-lg font-bold text-white tracking-tight sm:text-xl">
-              Equipment Dictionary &amp; Full ATP Lifecycle
+
+            <h2 className="mt-1 text-xl font-bold text-white tracking-tight sm:text-2xl flex items-center gap-2">
+              <span>Equipment Commissioning Progress</span>
+              <span className="rounded-xl bg-cyan-500/10 border border-cyan-500/30 px-3 py-0.5 font-mono text-base font-bold text-cyan-400">
+                {metrics.overallProgressPercent}% Real-Time Total
+              </span>
             </h2>
-            <p className="text-xs text-slate-400">
-              Project-isolated equipment tracking with equipment-wise commissioning progress and color-coded ATP status (Pass = Green, Fail = Red, Testing = Amber, Planned = Slate).
+            <p className="text-xs text-slate-400 mt-0.5 max-w-2xl">
+              Live real-time progress percentage calculated per equipment unit from field testing executions and CAS milestones. Updates instantly across all screens the second any activity or test status changes.
             </p>
           </div>
 
           <div className="flex items-center space-x-2">
             <button
-              onClick={loadEquipment}
-              className="flex items-center space-x-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-700"
+              onClick={() => {
+                loadEquipment();
+              }}
+              className="flex items-center space-x-1.5 rounded-xl border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-700 hover:text-white transition"
+              title="Refresh Equipment Dictionary"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
               <span>Refresh</span>
             </button>
           </div>
         </div>
 
-        {/* Search & Filter Controls */}
-        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-4">
+        {/* Real-Time Progress KPI Cards */}
+        <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5">
+          {/* Main Overall Progress Card */}
+          <div className="col-span-2 sm:col-span-2 lg:col-span-2 rounded-xl border border-cyan-500/30 bg-gradient-to-r from-cyan-950/50 to-blue-950/40 p-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold uppercase font-mono text-cyan-300 flex items-center gap-1.5">
+                <Activity className="h-4 w-4 text-cyan-400" />
+                <span>Overall Real-Time Progress</span>
+              </span>
+              <span className="font-mono text-2xl font-black text-cyan-300">
+                {metrics.overallProgressPercent}%
+              </span>
+            </div>
+
+            <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${
+                  metrics.overallProgressPercent === 100
+                    ? 'bg-emerald-500'
+                    : metrics.overallProgressPercent > 0
+                    ? 'bg-gradient-to-r from-cyan-500 to-blue-500'
+                    : 'bg-slate-700'
+                }`}
+                style={{ width: `${Math.max(metrics.overallProgressPercent, 2)}%` }}
+              />
+            </div>
+
+            <div className="mt-2 flex items-center justify-between text-[11px] font-mono text-slate-400">
+              <span>{metrics.totalPassedPhases} of {metrics.totalAllPhases} ATP Phases Passed</span>
+              <span>
+                {metrics.freshPlanned === metrics.total ? (
+                  <span className="text-amber-400 font-semibold">✨ Fresh State (0 Assignments)</span>
+                ) : (
+                  <span>{metrics.passed} Units 100% Complete</span>
+                )}
+              </span>
+            </div>
+          </div>
+
+          {/* Discipline: Mechanical */}
+          <div className="rounded-xl border border-blue-900/40 bg-blue-950/20 p-3.5 flex flex-col justify-between">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold text-blue-300 uppercase font-mono">Mechanical</span>
+              <span className="font-mono text-sm font-bold text-blue-400">{metrics.mech.percent}%</span>
+            </div>
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full rounded-full bg-blue-500 transition-all duration-500"
+                style={{ width: `${metrics.mech.percent}%` }}
+              />
+            </div>
+            <div className="mt-1 text-[10px] text-slate-400 font-mono">
+              {metrics.mech.passed}/{metrics.mech.total} ATPs ({metrics.mech.count} Units)
+            </div>
+          </div>
+
+          {/* Discipline: Electrical */}
+          <div className="rounded-xl border border-amber-900/40 bg-amber-950/20 p-3.5 flex flex-col justify-between">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold text-amber-300 uppercase font-mono">Electrical</span>
+              <span className="font-mono text-sm font-bold text-amber-400">{metrics.elec.percent}%</span>
+            </div>
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full rounded-full bg-amber-500 transition-all duration-500"
+                style={{ width: `${metrics.elec.percent}%` }}
+              />
+            </div>
+            <div className="mt-1 text-[10px] text-slate-400 font-mono">
+              {metrics.elec.passed}/{metrics.elec.total} ATPs ({metrics.elec.count} Units)
+            </div>
+          </div>
+
+          {/* Discipline: ICT */}
+          <div className="rounded-xl border border-emerald-900/40 bg-emerald-950/20 p-3.5 flex flex-col justify-between">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold text-emerald-300 uppercase font-mono">ICT</span>
+              <span className="font-mono text-sm font-bold text-emerald-400">{metrics.ict.percent}%</span>
+            </div>
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full rounded-full bg-emerald-500 transition-all duration-500"
+                style={{ width: `${metrics.ict.percent}%` }}
+              />
+            </div>
+            <div className="mt-1 text-[10px] text-slate-400 font-mono">
+              {metrics.ict.passed}/{metrics.ict.total} ATPs ({metrics.ict.count} Units)
+            </div>
+          </div>
+        </div>
+
+        {/* Status Count Pills */}
+        <div className="mt-3.5 flex flex-wrap items-center gap-2 pt-3 border-t border-slate-800/80 text-xs">
+          <span className="text-slate-400 font-mono text-[11px]">Lifecycle Breakdown:</span>
+          <span className="inline-flex items-center space-x-1.5 rounded-lg border border-slate-700 bg-slate-950/80 px-2.5 py-1 text-slate-300 font-mono">
+            <span>Planned / Fresh (0%):</span>
+            <strong className="text-white">{metrics.freshPlanned}</strong>
+          </span>
+          <span className="inline-flex items-center space-x-1.5 rounded-lg border border-amber-600/40 bg-amber-950/30 px-2.5 py-1 text-amber-300 font-mono">
+            <span>In Testing / Execution:</span>
+            <strong className="text-amber-200">{metrics.testing}</strong>
+          </span>
+          <span className="inline-flex items-center space-x-1.5 rounded-lg border border-emerald-600/40 bg-emerald-950/30 px-2.5 py-1 text-emerald-300 font-mono">
+            <span>Fully Passed (100%):</span>
+            <strong className="text-emerald-200">{metrics.passed}</strong>
+          </span>
+          {metrics.failed > 0 && (
+            <span className="inline-flex items-center space-x-1.5 rounded-lg border border-rose-600/40 bg-rose-950/30 px-2.5 py-1 text-rose-300 font-mono">
+              <span>Failed / Corrective:</span>
+              <strong className="text-rose-200">{metrics.failed}</strong>
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* ========================================================= */}
+      {/* SEARCH, PROGRESS FILTER, AND SORT CONTROLS */}
+      {/* ========================================================= */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           {/* Search by Tag or Name */}
-          <div className="relative">
+          <div className="relative lg:col-span-2">
             <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search tag (e.g. AHU-001, FCU, CHILLER)..."
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
+              placeholder="Search tag (e.g. AHU-001, FCU, CHILLER, PUMP)..."
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
             />
           </div>
 
-          {/* Discipline Filter */}
-          <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-1">
+          {/* Discipline Selector */}
+          <div className="flex rounded-xl border border-slate-700 bg-slate-950 p-1">
             {['All', 'Mechanical', 'Electrical', 'ICT'].map((d) => (
               <button
                 key={d}
                 onClick={() => handleDisciplineChange(d)}
-                className={`flex-1 rounded-md py-1 text-xs font-semibold transition-all ${
-                  disciplineFilter === d ? 'bg-cyan-600 text-white shadow-sm' : 'text-slate-400 hover:text-white'
+                className={`flex-1 rounded-lg py-1 px-2 text-xs font-semibold transition-all whitespace-nowrap ${
+                  disciplineFilter === d
+                    ? 'bg-cyan-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-white'
                 }`}
               >
                 {d}
@@ -167,12 +559,47 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
             ))}
           </div>
 
-          {/* System Filter */}
+          {/* Real-Time Progress % Filter */}
           <div>
+            <select
+              value={progressFilter}
+              onChange={(e) => setProgressFilter(e.target.value)}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-cyan-500 focus:outline-none font-mono"
+            >
+              <option value="All">All Progress Percentages</option>
+              <option value="zero">0% (Fresh / Not Started)</option>
+              <option value="in_progress">1% - 99% (In Progress)</option>
+              <option value="completed">100% (Fully Passed)</option>
+            </select>
+          </div>
+
+          {/* Sort By Selector */}
+          <div>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value)}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-cyan-500 focus:outline-none font-mono"
+            >
+              <option value="tag">Sort: Tag (A → Z)</option>
+              <option value="progress_desc">Sort: Progress % (High → Low)</option>
+              <option value="progress_asc">Sort: Progress % (Low → High)</option>
+              <option value="discipline">Sort: Discipline</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Secondary Filter Row: System & Overall Status */}
+        <div className="mt-3 flex flex-wrap items-center gap-3 pt-3 border-t border-slate-800/80">
+          <div className="flex items-center space-x-2 text-xs text-slate-400 font-mono">
+            <Filter className="h-3.5 w-3.5" />
+            <span>Refine By:</span>
+          </div>
+
+          <div className="w-48">
             <select
               value={systemFilter}
               onChange={(e) => setSystemFilter(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-cyan-500 focus:outline-none"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-white focus:border-cyan-500 focus:outline-none"
             >
               <option value="All">All Systems ({systems.length})</option>
               {systems.map((s) => (
@@ -183,24 +610,30 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
             </select>
           </div>
 
-          {/* Status Filter */}
-          <div>
+          <div className="w-44">
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-cyan-500 focus:outline-none"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-white focus:border-cyan-500 focus:outline-none"
             >
               <option value="All">All Statuses</option>
-              <option value="Planned">Planned</option>
+              <option value="Planned">Planned (Fresh)</option>
               <option value="Testing">Testing / In Progress</option>
               <option value="Passed">Passed (Complete)</option>
               <option value="Failed">Failed / Corrective</option>
             </select>
           </div>
+
+          <span className="ml-auto text-xs text-slate-400 font-mono">
+            Showing <strong className="text-white">{filteredEquipment.length}</strong> of{' '}
+            <strong className="text-slate-300">{metrics.total}</strong> units
+          </span>
         </div>
       </div>
 
-      {/* Equipment Table */}
+      {/* ========================================================= */}
+      {/* EQUIPMENT TABLE WITH REAL-TIME PROGRESS PERCENTAGE */}
+      {/* ========================================================= */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/60 shadow-sm overflow-hidden">
         {loading ? (
           <div className="flex h-64 items-center justify-center">
@@ -215,22 +648,24 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
             <span>{error}</span>
           </div>
         ) : filteredEquipment.length === 0 ? (
-          <div className="p-12 text-center text-xs text-slate-500">
-            No equipment units match the selected filters in {activeProject.name}.
+          <div className="p-12 text-center text-xs text-slate-500 space-y-2">
+            <Layers className="h-8 w-8 mx-auto text-slate-600" />
+            <p className="font-semibold text-slate-400">No equipment units match the selected filters in {activeProject.name}.</p>
+            <p className="text-[11px] text-slate-500">Try adjusting your search query, progress percentage, or discipline filter.</p>
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-800 bg-slate-950/60 font-mono text-[11px] uppercase text-slate-400">
-                  <th className="px-4 py-3 font-semibold">Tag</th>
+                <tr className="border-b border-slate-800 bg-slate-950/80 font-mono text-[11px] uppercase text-slate-400">
+                  <th className="px-4 py-3 font-semibold">Equipment Tag</th>
                   <th className="px-4 py-3 font-semibold">Equipment Name</th>
                   <th className="px-4 py-3 font-semibold">Discipline</th>
                   <th className="px-4 py-3 font-semibold">System</th>
                   <th className="px-4 py-3 font-semibold">Location</th>
+                  <th className="px-4 py-3 font-semibold text-center">Real-Time Progress %</th>
                   <th className="px-4 py-3 font-semibold">Overall Status</th>
-                  <th className="px-4 py-3 font-semibold">Progress Status</th>
-                  <th className="px-4 py-3 font-semibold">ATP Phases (Pass/Fail)</th>
+                  <th className="px-4 py-3 font-semibold">ATP Protocol Progression</th>
                   <th className="px-4 py-3 font-semibold text-right">Actions</th>
                 </tr>
               </thead>
@@ -266,28 +701,19 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                       </td>
                       <td className="px-4 py-3 text-slate-300">{eq.system}</td>
                       <td className="px-4 py-3 text-slate-400 font-mono text-[11px]">
-                        {eq.buildingName || 'Building'} • {eq.floor || 'Level 1'}
+                        {eq.buildingName && eq.buildingName !== 'KAFD Building' && eq.buildingName !== 'Building'
+                          ? eq.buildingName
+                          : activeProject?.name && activeProject.name !== 'All Projects'
+                          ? `${activeProject.name} Building`
+                          : 'Main Building'} • {eq.floor || 'Level 1'}
                       </td>
+
+                      {/* REAL-TIME PROGRESS PERCENTAGE COLUMN */}
                       <td className="px-4 py-3">
-                        <span
-                          className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider font-mono border ${
-                            eq.status === 'Passed'
-                              ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/50'
-                              : eq.status === 'Failed'
-                              ? 'bg-rose-950/80 text-rose-300 border-rose-500/50'
-                              : eq.status === 'Testing'
-                              ? 'bg-amber-950/80 text-amber-300 border-amber-500/50'
-                              : 'bg-slate-800 text-slate-400 border-slate-700'
-                          }`}
-                        >
-                          {eq.status || 'Planned'}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="w-28 space-y-1">
+                        <div className="w-36 space-y-1.5 mx-auto">
                           <div className="flex items-center justify-between text-[11px] font-mono">
                             <span
-                              className={`font-bold ${
+                              className={`inline-flex items-center space-x-1 font-bold ${
                                 progress === 100
                                   ? 'text-emerald-400'
                                   : progress > 0
@@ -295,26 +721,53 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                                   : 'text-slate-400'
                               }`}
                             >
-                              {progress}%
+                              <span>{progress}%</span>
+                              {progress === 100 && (
+                                <CheckCircle2 className="h-3 w-3 text-emerald-400 inline" />
+                              )}
+                              {progress === 0 && (
+                                <span className="text-[9px] font-normal text-slate-500 font-sans">(Fresh)</span>
+                              )}
                             </span>
                             <span className="text-[10px] text-slate-400">
-                              {passed}/{total}
+                              {passed}/{total} ATPs
                             </span>
                           </div>
-                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                          <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800 border border-slate-800">
                             <div
-                              className={`h-full rounded-full transition-all ${
+                              className={`h-full rounded-full transition-all duration-300 ${
                                 progress === 100
-                                  ? 'bg-emerald-500'
+                                  ? 'bg-emerald-500 shadow-sm shadow-emerald-500/50'
                                   : progress > 0
-                                  ? 'bg-cyan-500'
+                                  ? 'bg-gradient-to-r from-cyan-500 to-blue-500'
                                   : 'bg-slate-700'
                               }`}
-                              style={{ width: `${progress}%` }}
+                              style={{ width: `${Math.max(progress, 0)}%` }}
                             />
                           </div>
                         </div>
                       </td>
+
+                      {/* Overall Status */}
+                      <td className="px-4 py-3">
+                        <span
+                          className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider font-mono border ${
+                            eq.status === 'Passed' || progress === 100
+                              ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/50'
+                              : eq.status === 'Failed'
+                              ? 'bg-rose-950/80 text-rose-300 border-rose-500/50'
+                              : eq.status === 'Testing'
+                              ? 'bg-amber-950/80 text-amber-300 border-amber-500/50'
+                              : eq.status === 'Assigned'
+                              ? 'bg-blue-950/80 text-blue-300 border-blue-500/50'
+                              : 'bg-slate-800 text-slate-400 border-slate-700'
+                          }`}
+                        >
+                          {eq.status || 'Planned'}
+                        </span>
+                      </td>
+
+                      {/* ATP Phases breakdown */}
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap gap-1">
                           {phases.map((phase) => {
@@ -326,6 +779,8 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                                 ? 'bg-rose-950/80 text-rose-300 border border-rose-500/50 shadow-sm'
                                 : phaseStatus === 'Testing'
                                 ? 'bg-amber-950/80 text-amber-300 border border-amber-500/50 animate-pulse'
+                                : phaseStatus === 'Assigned'
+                                ? 'bg-blue-950/80 text-blue-300 border border-blue-500/50'
                                 : 'bg-slate-800/80 text-slate-400 border border-slate-700/60';
 
                             return (
@@ -335,30 +790,56 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                                 className={`flex items-center space-x-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${colorClass}`}
                               >
                                 <span>{phase}</span>
-                                {phaseStatus === 'Passed' && <CheckCircle2 className="h-2.5 w-2.5 text-emerald-400 inline" />}
-                                {phaseStatus === 'Failed' && <XCircle className="h-2.5 w-2.5 text-rose-400 inline" />}
-                                {phaseStatus === 'Testing' && <Clock className="h-2.5 w-2.5 text-amber-400 inline" />}
+                                {phaseStatus === 'Passed' && (
+                                  <CheckCircle2 className="h-2.5 w-2.5 text-emerald-400 inline" />
+                                )}
+                                {phaseStatus === 'Failed' && (
+                                  <XCircle className="h-2.5 w-2.5 text-rose-400 inline" />
+                                )}
+                                {phaseStatus === 'Testing' && (
+                                  <Clock className="h-2.5 w-2.5 text-amber-400 inline" />
+                                )}
+                                {phaseStatus === 'Assigned' && (
+                                  <Zap className="h-2.5 w-2.5 text-blue-400 inline" />
+                                )}
                               </span>
                             );
                           })}
                         </div>
                       </td>
+
+                      {/* Actions */}
                       <td className="px-4 py-3 text-right">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openDrawer(eq.id);
-                          }}
-                          className="rounded bg-slate-800 px-2.5 py-1 text-xs font-semibold text-cyan-300 hover:bg-slate-700"
-                        >
-                          History
-                        </button>
+                        <div className="flex items-center justify-end space-x-1.5">
+                          {onAssignEquipment && (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onAssignEquipment(eq.id);
+                              }}
+                              className="rounded-lg bg-cyan-600/30 border border-cyan-500/40 px-2 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-600/50 transition"
+                              title="Assign testing activity for this equipment"
+                            >
+                              Assign
+                            </button>
+                          )}
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openDrawer(eq.id);
+                            }}
+                            className="rounded-lg bg-slate-800 border border-slate-700 px-2.5 py-1 text-xs font-semibold text-slate-300 hover:bg-slate-700 hover:text-white transition"
+                          >
+                            Details
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
+
             {filteredEquipment.length > displayLimit && (
               <div className="flex items-center justify-between border-t border-slate-800 bg-slate-950/60 p-4">
                 <span className="text-xs text-slate-400 font-mono">
@@ -376,20 +857,27 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
         )}
       </div>
 
-      {/* Equipment History Slide-out Drawer */}
+      {/* ========================================================= */}
+      {/* EQUIPMENT DETAILS & REAL-TIME PROGRESS DRAWER */}
+      {/* ========================================================= */}
       {selectedEqId && (
         <div className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-sm">
           <div className="h-full w-full max-w-xl bg-slate-900 border-l border-slate-800 shadow-2xl flex flex-col">
             {/* Drawer Header */}
             <div className="flex items-center justify-between border-b border-slate-800 px-6 py-4">
               <div className="flex items-center space-x-3">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-cyan-500/20 text-cyan-400">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-cyan-500/20 text-cyan-400 border border-cyan-500/30">
                   <Wrench className="h-5 w-5" />
                 </div>
                 <div>
-                  <h3 className="font-mono text-base font-bold text-white">
-                    {selectedDetails?.equipment.tag}
-                  </h3>
+                  <div className="flex items-center space-x-2">
+                    <h3 className="font-mono text-base font-bold text-white">
+                      {selectedDetails?.equipment.tag}
+                    </h3>
+                    <span className="rounded bg-cyan-950 border border-cyan-800/40 px-2 py-0.5 font-mono text-[10px] font-bold text-cyan-300">
+                      {selectedDetails?.equipment.progressPercent ?? 0}% Complete
+                    </span>
+                  </div>
                   <p className="text-xs text-slate-400">
                     {selectedDetails?.equipment.name} • {selectedDetails?.equipment.discipline}
                   </p>
@@ -409,12 +897,60 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                 </div>
               ) : selectedDetails ? (
                 <>
+                  {/* Real-Time Commissioning Progress Card */}
+                  <div className="rounded-xl border border-cyan-500/30 bg-gradient-to-br from-cyan-950/40 to-slate-950 p-4 space-y-3 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold uppercase font-mono text-cyan-300 flex items-center gap-1.5">
+                        <Activity className="h-4 w-4 text-cyan-400" />
+                        <span>Live Commissioning Progress</span>
+                      </span>
+                      <span className="font-mono text-xl font-black text-cyan-300">
+                        {selectedDetails.equipment.progressPercent ?? 0}%
+                      </span>
+                    </div>
+
+                    <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${
+                          (selectedDetails.equipment.progressPercent ?? 0) === 100
+                            ? 'bg-emerald-500 shadow-sm shadow-emerald-500/50'
+                            : (selectedDetails.equipment.progressPercent ?? 0) > 0
+                            ? 'bg-gradient-to-r from-cyan-500 to-blue-500'
+                            : 'bg-slate-700'
+                        }`}
+                        style={{ width: `${Math.max(selectedDetails.equipment.progressPercent ?? 0, 0)}%` }}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between font-mono text-[11px] text-slate-400">
+                      <span>
+                        {selectedDetails.equipment.passedPhases ?? 0} of{' '}
+                        {selectedDetails.equipment.totalPhases ?? selectedDetails.equipment.atpPhases?.length ?? 5} Phases Passed
+                      </span>
+                      <span
+                        className={`font-bold ${
+                          selectedDetails.equipment.status === 'Passed'
+                            ? 'text-emerald-400'
+                            : selectedDetails.equipment.status === 'Testing'
+                            ? 'text-amber-400'
+                            : selectedDetails.equipment.status === 'Failed'
+                            ? 'text-rose-400'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        Status: {selectedDetails.equipment.status || 'Planned'}
+                      </span>
+                    </div>
+                  </div>
+
                   {/* Metadata Specs Card */}
                   <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-3 text-xs">
                     <div className="grid grid-cols-2 gap-3">
                       <div>
                         <span className="text-slate-500 font-mono uppercase text-[10px]">Project:</span>
-                        <p className="font-medium text-slate-200">{selectedDetails.equipment.projectName || activeProject.name}</p>
+                        <p className="font-medium text-slate-200">
+                          {selectedDetails.equipment.projectName || activeProject.name}
+                        </p>
                       </div>
                       <div>
                         <span className="text-slate-500 font-mono uppercase text-[10px]">Location:</span>
@@ -427,42 +963,8 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                         <p className="font-medium text-slate-200">{selectedDetails.equipment.system}</p>
                       </div>
                       <div>
-                        <span className="text-slate-500 font-mono uppercase text-[10px]">Overall Status:</span>
-                        <p
-                          className={`font-mono font-bold ${
-                            selectedDetails.equipment.status === 'Passed'
-                              ? 'text-emerald-400'
-                              : selectedDetails.equipment.status === 'Failed'
-                              ? 'text-rose-400'
-                              : selectedDetails.equipment.status === 'Testing'
-                              ? 'text-amber-400'
-                              : 'text-slate-400'
-                          }`}
-                        >
-                          {selectedDetails.equipment.status || 'Planned'}
-                        </p>
-                      </div>
-                    </div>
-
-                    {/* Progress Status Bar in Drawer */}
-                    <div className="border-t border-slate-800/80 pt-3 space-y-1.5">
-                      <div className="flex items-center justify-between font-mono text-xs">
-                        <span className="text-slate-400">Commissioning Progress:</span>
-                        <span className="font-bold text-cyan-400">
-                          {selectedDetails.equipment.progressPercent ?? 0}% ({selectedDetails.equipment.passedPhases ?? 0}/{selectedDetails.equipment.totalPhases ?? selectedDetails.equipment.atpPhases?.length ?? 5} Phases Passed)
-                        </span>
-                      </div>
-                      <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
-                        <div
-                          className={`h-full rounded-full transition-all ${
-                            (selectedDetails.equipment.progressPercent ?? 0) === 100
-                              ? 'bg-emerald-500'
-                              : (selectedDetails.equipment.progressPercent ?? 0) > 0
-                              ? 'bg-cyan-500'
-                              : 'bg-slate-700'
-                          }`}
-                          style={{ width: `${selectedDetails.equipment.progressPercent ?? 0}%` }}
-                        />
+                        <span className="text-slate-500 font-mono uppercase text-[10px]">Discipline:</span>
+                        <p className="font-medium text-slate-200">{selectedDetails.equipment.discipline}</p>
                       </div>
                     </div>
                   </div>
@@ -473,7 +975,15 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                       Commissioning Protocol Progression (ATP-01 to ATP-05)
                     </h4>
                     <div className="space-y-2">
-                      {(selectedDetails.equipment.atpPhases || ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05']).map((phase) => {
+                      {(
+                        selectedDetails.equipment.atpPhases || [
+                          'ATP-01',
+                          'ATP-02',
+                          'ATP-03',
+                          'ATP-04',
+                          'ATP-05',
+                        ]
+                      ).map((phase) => {
                         const phaseStatus = selectedDetails.equipment.atpStatusMap?.[phase] || 'Planned';
                         const matchingAsg = selectedDetails.assignments.find((a) => a.atpCode === phase);
 
@@ -487,6 +997,8 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                                 ? 'border-rose-500/40 bg-rose-950/20'
                                 : phaseStatus === 'Testing'
                                 ? 'border-amber-500/40 bg-amber-950/20'
+                                : phaseStatus === 'Assigned'
+                                ? 'border-blue-500/40 bg-blue-950/20'
                                 : 'border-slate-800 bg-slate-950/40'
                             }`}
                           >
@@ -499,6 +1011,8 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                                     ? 'bg-rose-950 text-rose-400 border-rose-800/40'
                                     : phaseStatus === 'Testing'
                                     ? 'bg-amber-950 text-amber-400 border-amber-800/40'
+                                    : phaseStatus === 'Assigned'
+                                    ? 'bg-blue-950 text-blue-400 border-blue-800/40'
                                     : 'bg-slate-800 text-slate-400 border-slate-700'
                                 }`}
                               >
@@ -525,6 +1039,8 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                                   ? 'bg-rose-950 text-rose-300 border-rose-500/40'
                                   : phaseStatus === 'Testing'
                                   ? 'bg-amber-950 text-amber-300 border-amber-500/40 animate-pulse'
+                                  : phaseStatus === 'Assigned'
+                                  ? 'bg-blue-950 text-blue-300 border-blue-500/40'
                                   : 'bg-slate-800 text-slate-400 border-slate-700'
                               }`}
                             >
@@ -550,7 +1066,7 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                           <div className="flex items-center justify-between">
                             <span className="font-mono font-bold text-cyan-300">{c.activityNumber}</span>
                             <span
-                              className={`rounded px-1.5 py-0.2 font-mono text-[10px] ${
+                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
                                 c.status === 'Approved Pass'
                                   ? 'bg-emerald-950 text-emerald-400'
                                   : c.status === 'Approved Fail'
@@ -579,7 +1095,9 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                       Test Assignments &amp; Historical Approvals ({selectedDetails.assignments.length})
                     </h4>
                     {selectedDetails.assignments.length === 0 ? (
-                      <p className="text-xs text-slate-500 italic">No field tests assigned for this unit yet.</p>
+                      <p className="text-xs text-slate-500 italic bg-slate-950/40 p-3 rounded-xl border border-slate-800">
+                        No field tests assigned for this unit yet. (Fresh State)
+                      </p>
                     ) : (
                       <div className="space-y-2">
                         {selectedDetails.assignments.map((asg) => (

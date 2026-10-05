@@ -38,7 +38,60 @@ export interface User {
   phone?: string;
   projectIds?: string[];
   primaryProjectId?: string;
+  theme?: ThemeName;
   createdAt: string;
+}
+
+export type ThemeName =
+  | 'slate'
+  | 'midnight'
+  | 'emerald'
+  | 'amber'
+  | 'cobalt'
+  | 'crimson'
+  | 'titanium'
+  | 'violet'
+  | 'copper'
+  | 'matrix'
+  | 'nordic'
+  | 'solar'
+  | 'cyber'
+  | 'desert'
+  | 'ocean'
+  | 'steel';
+
+export interface UserSettings {
+  userId: string;
+  theme: ThemeName;
+  compactMode: boolean;
+  defaultProjectId: string;
+  defaultPriority: PriorityLevel;
+  defaultDiscipline: DisciplineType | 'All';
+  autoRefreshSeconds: number;
+  tablePageSize: number;
+  notificationsEmail: boolean;
+  notificationsTaskAssigned: boolean;
+  notificationsReviewReady: boolean;
+  notificationsOverdueAlerts: boolean;
+  dateFormat: 'YYYY-MM-DD' | 'DD/MM/YYYY' | 'MM/DD/YYYY';
+  timeZone: string;
+  signoffTitle: string;
+  customNotes: string;
+  updatedAt: string;
+}
+
+export interface SystemSettings {
+  companyName: string;
+  portalTitle: string;
+  leadCommissioningAgent: string;
+  minPhotoEvidenceCount: number;
+  enforceMandatoryPhotos: boolean;
+  defaultInspectionNoticeHours: number;
+  allowTechnicianSelfAssignment: boolean;
+  requireWitnessSignoff: boolean;
+  defaultLocation: string;
+  safetyNotice: string;
+  updatedAt: string;
 }
 
 export interface Project {
@@ -92,8 +145,8 @@ export interface EquipmentItem {
   floor?: string;
   atpPhases?: string[];
   requiredPhases?: string[];
-  status: 'Planned' | 'Testing' | 'Passed' | 'Failed';
-  atpStatusMap?: Record<string, 'Passed' | 'Failed' | 'Testing' | 'Planned'>;
+  status: 'Planned' | 'Assigned' | 'Testing' | 'Passed' | 'Failed';
+  atpStatusMap?: Record<string, 'Passed' | 'Failed' | 'Testing' | 'Assigned' | 'Planned'>;
   passedPhases?: number;
   totalPhases?: number;
   progressPercent?: number;
@@ -121,6 +174,7 @@ export interface CASActivity {
   status: 'Planned' | 'Assigned' | 'In Progress' | 'Submitted' | 'Approved Pass' | 'Approved Fail';
   activeAssignmentId?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface ChecklistItem {

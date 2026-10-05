@@ -21,6 +21,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
 import { AdminApproval, Attachment, Checklist, TaskAssignment, TestExecution } from '../types';
 
@@ -34,10 +35,26 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
   onClearInitialId,
 }) => {
   const { broadcastRefresh, triggerRefresh } = useAuth();
-  const [loadingList, setLoadingList] = useState(true);
+  const { tasks: liveTasks } = useRealtime();
+  const [loadingList, setLoadingList] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [assignments, setAssignments] = useState<TaskAssignment[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(initialAssignmentId || null);
+
+  // Synchronize instantly from real-time snapshot
+  useEffect(() => {
+    if (liveTasks && liveTasks.length > 0) {
+      setAssignments(liveTasks);
+      if (!selectedId) {
+        const submitted = liveTasks.find((a) => a.status === 'Submitted for Review');
+        if (submitted) {
+          setSelectedId(submitted.id);
+        } else if (liveTasks.length > 0) {
+          setSelectedId(liveTasks[0].id);
+        }
+      }
+    }
+  }, [liveTasks]);
 
   // Selected Detail
   const [detail, setDetail] = useState<{
@@ -95,14 +112,6 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
       loadSubmissions(initialAssignmentId);
     }
   }, [initialAssignmentId]);
-
-  // Real-time background sync so newly submitted tests appear immediately without refreshing the site
-  useEffect(() => {
-    const interval = setInterval(() => {
-      loadSubmissions();
-    }, 4000);
-    return () => clearInterval(interval);
-  }, [selectedId]);
 
   useEffect(() => {
     if (!selectedId) {

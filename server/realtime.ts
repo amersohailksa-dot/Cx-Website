@@ -14,10 +14,20 @@ export interface RealtimeEvent {
     | 'cas:created'
     | 'cas:updated'
     | 'cas:deleted'
+    | 'cas:batch_deleted'
+    | 'cas:batch_updated'
+    | 'user:created'
+    | 'user:updated'
+    | 'user:deleted'
+    | 'project:created'
+    | 'project:updated'
+    | 'project:deleted'
     | 'execution:started'
     | 'execution:submitted'
     | 'approval:decided'
     | 'notification:created'
+    | 'settings:user_updated'
+    | 'settings:system_updated'
     | 'system:sync';
   data: any;
   timestamp: string;
