@@ -259,6 +259,9 @@ export interface TaskAssignment {
   adminFeedback?: string;
   adminApprovalId?: string;
   returnedAt?: string;
+  complianceStatus?: 'Complied' | 'Pending';
+  compliedAt?: string;
+  complianceNotes?: string;
   attachments?: Attachment[];
   createdAt: string;
   updatedAt: string;
@@ -286,6 +289,9 @@ export interface TestExecution {
   generalRemarks: string;
   adminFeedback?: string;
   adminComment?: string;
+  complianceStatus?: 'Complied' | 'Pending';
+  compliedAt?: string;
+  complianceNotes?: string;
   proposedResult: 'Pass' | 'Fail' | 'Reschedule';
   photos: Attachment[]; // Minimum 3 site photos required
   documents: Attachment[];
@@ -363,3 +369,23 @@ export interface DashboardMetrics {
     completionPercentage: number;
   }[];
 }
+
+/**
+ * Strips non-alphanumeric noise, upper-cases, and strips leading zeros from numbers
+ * e.g. "FCU-001" -> "FCU-1", "FCU-01" -> "FCU-1", "AHU-010" -> "AHU-10"
+ */
+export function canonicalTag(tag?: string): string {
+  if (!tag) return '';
+  return tag.trim().toUpperCase().replace(/(\D+)0*(\d+)/g, '$1$2');
+}
+
+/**
+ * Extracts numeric value from CAS number string for true numerical serial sorting
+ * e.g. "CAS#1" -> 1, "CAS#61" -> 61, "CAS02" -> 2, "CAS66" -> 66
+ */
+export function parseCASNumber(activityNumber?: string): number {
+  if (!activityNumber) return Number.MAX_SAFE_INTEGER;
+  const match = activityNumber.match(/\d+/);
+  return match ? parseInt(match[0], 10) : Number.MAX_SAFE_INTEGER;
+}
+

@@ -15,6 +15,7 @@ interface AuthContextType {
   unreadNotificationsCount: number;
   markNotificationRead: (id: string) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
+  dismissNotification: (id: string) => Promise<void>;
   refreshNotifications: () => Promise<void>;
   realtimeConnected: boolean;
   triggerRefresh: number;
@@ -287,6 +288,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
   };
 
+  const dismissNotification = async (id: string) => {
+    setNotifications((prev) => prev.filter((n) => n.id !== id));
+    try {
+      await api.deleteNotification(id);
+    } catch (err) {
+      console.error('Failed to delete notification:', err);
+    }
+  };
+
   const unreadNotificationsCount = notifications.filter((n) => !n.read).length;
 
   return (
@@ -301,6 +311,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         unreadNotificationsCount,
         markNotificationRead,
         markAllNotificationsRead,
+        dismissNotification,
         refreshNotifications,
         realtimeConnected,
         triggerRefresh,

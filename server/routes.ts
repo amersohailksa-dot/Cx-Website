@@ -305,10 +305,10 @@ apiRouter.put('/assignments/:id', requireAuth, requireAdmin, (req: Request, res:
 });
 
 // Admin deletes/removes assigned task
-apiRouter.delete('/assignments/:id', requireAuth, requireAdmin, (req: Request, res: Response) => {
+apiRouter.delete('/assignments/:id', requireAuth, requireAdmin, async (req: Request, res: Response) => {
   const adminUser = (req as any).user;
   try {
-    const result = dbService.deleteAssignment(adminUser, req.params.id);
+    const result = await dbService.deleteAssignment(adminUser, req.params.id);
     return res.json(result);
   } catch (err: any) {
     return res.status(400).json({ error: err.message });
@@ -494,6 +494,12 @@ apiRouter.post('/notifications/read-all', requireAuth, (req: Request, res: Respo
   const user = (req as any).user;
   dbService.markAllNotificationsAsRead(user.id);
   return res.json({ success: true });
+});
+
+apiRouter.delete('/notifications/:id', requireAuth, async (req: Request, res: Response) => {
+  const user = (req as any).user;
+  const ok = await dbService.deleteNotification(user.id, req.params.id);
+  return res.json({ success: ok });
 });
 
 // ==========================================

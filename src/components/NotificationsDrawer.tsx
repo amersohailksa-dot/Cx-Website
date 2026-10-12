@@ -7,6 +7,7 @@ import {
   Clock,
   ExternalLink,
   Info,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -23,7 +24,7 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
   onClose,
   onNavigateToTask,
 }) => {
-  const { notifications, markNotificationRead, markAllNotificationsRead } = useAuth();
+  const { notifications, markNotificationRead, markAllNotificationsRead, dismissNotification } = useAuth();
 
   if (!isOpen) return null;
 
@@ -92,9 +93,22 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
                       {icon}
                       <span>{n.title}</span>
                     </div>
-                    <span className="font-mono text-[10px] text-slate-500">
-                      {new Date(n.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                    </span>
+                    <div className="flex items-center space-x-1.5 ml-2">
+                      <span className="font-mono text-[10px] text-slate-500">
+                        {new Date(n.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          dismissNotification(n.id);
+                        }}
+                        title="Clear this notification"
+                        className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-red-400 transition-colors"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
                   </div>
 
                   <p className="text-slate-300 leading-relaxed">{n.message}</p>

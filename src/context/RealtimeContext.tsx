@@ -344,7 +344,25 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               }
             }
           });
-          const allCAS = Array.from(casMap.values());
+          // Deduplicate by logical key: (projectId, equipmentTag, atpCode, atpSubType)
+          const uniqueCASMap = new Map<string, CASActivity>();
+          for (const item of casMap.values()) {
+            if (!item || !item.equipmentTag) continue;
+            const tag = item.equipmentTag.trim().toUpperCase();
+            const subType = item.atpSubType || '';
+            const logicalKey = `${item.projectId || ''}__${tag}__${item.atpCode}__${subType}`;
+
+            if (!uniqueCASMap.has(logicalKey)) {
+              uniqueCASMap.set(logicalKey, item);
+            } else {
+              // Prefer non-planned or active record if duplicate exists
+              const existing = uniqueCASMap.get(logicalKey)!;
+              if (item.status !== 'Planned' && existing.status === 'Planned') {
+                uniqueCASMap.set(logicalKey, item);
+              }
+            }
+          }
+          const allCAS = Array.from(uniqueCASMap.values());
           setCasActivities(allCAS);
           setTotalCASCount(allCAS.length);
           setLastSyncTime(new Date());

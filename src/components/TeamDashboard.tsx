@@ -35,7 +35,7 @@ export const TeamDashboard: React.FC<TeamDashboardProps> = ({ onOpenExecution, o
 
   // Real-time synchronization whenever Firestore snapshot fires
   useEffect(() => {
-    if (liveTasks) {
+    if (liveTasks !== undefined) {
       const myTasks =
         user?.role === 'admin'
           ? liveTasks
@@ -47,9 +47,11 @@ export const TeamDashboard: React.FC<TeamDashboardProps> = ({ onOpenExecution, o
 
   const loadTasks = async () => {
     try {
-      if (tasks.length === 0) setLoading(true);
+      if (tasks.length === 0 && (!liveTasks || liveTasks.length === 0)) setLoading(true);
       const data = await api.getAssignments();
-      setTasks(data);
+      if (!realtimeConnected) {
+        setTasks(data);
+      }
     } catch (err) {
       console.error('Failed to load assignments:', err);
     } finally {

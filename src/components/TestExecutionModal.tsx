@@ -50,6 +50,8 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
   const [proposedResult, setProposedResult] = useState<'Pass' | 'Fail' | 'Reschedule'>('Pass');
   const [photos, setPhotos] = useState<Attachment[]>([]);
   const [documents, setDocuments] = useState<Attachment[]>([]);
+  const [complianceStatus, setComplianceStatus] = useState<'Complied' | 'Pending'>('Complied');
+  const [complianceNotes, setComplianceNotes] = useState('');
 
   // Load Task, Checklist & Approval Details
   useEffect(() => {
@@ -142,6 +144,12 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
           setProposedResult(data.execution.proposedResult || 'Pass');
           setPhotos(data.execution.photos || []);
           setDocuments(data.execution.documents || []);
+          if (data.assignment?.complianceStatus) {
+            setComplianceStatus(data.assignment.complianceStatus as 'Complied' | 'Pending');
+          }
+          if (data.assignment?.complianceNotes) {
+            setComplianceNotes(data.assignment.complianceNotes);
+          }
         } else if (chk && chk.items) {
           // Initialize default answers
           const defaultMap: Record<string, any> = {};
@@ -360,6 +368,8 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
         proposedResult,
         photos,
         documents,
+        complianceStatus,
+        complianceNotes,
       });
 
       broadcastRefresh();
@@ -503,6 +513,55 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
                       {new Date(approval?.approvedAt || assignment?.returnedAt || '').toLocaleString()}
                     </span>
                   )}
+                </div>
+
+                {/* Requirement 5: Team Member Compliance Option */}
+                <div className="mt-3 rounded-lg border border-emerald-500/40 bg-emerald-950/20 p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-emerald-300 flex items-center space-x-1.5">
+                      <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                      <span>Team Member Correction Compliance:</span>
+                    </span>
+                    <div className="flex items-center space-x-2">
+                      <button
+                        type="button"
+                        id="compliance-yes-btn"
+                        onClick={() => setComplianceStatus('Complied')}
+                        className={`px-3 py-1 text-xs font-bold rounded-lg border transition-all ${
+                          complianceStatus === 'Complied'
+                            ? 'bg-emerald-600 text-white border-emerald-400 shadow-md ring-2 ring-emerald-400/50'
+                            : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-white'
+                        }`}
+                      >
+                        ✓ Yes / Complied
+                      </button>
+                      <button
+                        type="button"
+                        id="compliance-pending-btn"
+                        onClick={() => setComplianceStatus('Pending')}
+                        className={`px-3 py-1 text-xs font-bold rounded-lg border transition-all ${
+                          complianceStatus === 'Pending'
+                            ? 'bg-amber-600 text-white border-amber-400 shadow-md ring-2 ring-amber-400/50'
+                            : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-white'
+                        }`}
+                      >
+                        Pending
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-emerald-300 mb-1">
+                      Action Taken to Comply with Admin Comment:
+                    </label>
+                    <input
+                      type="text"
+                      value={complianceNotes}
+                      onChange={(e) => setComplianceNotes(e.target.value)}
+                      placeholder="e.g. Corrected FCU actuator configuration, verified valve seating, and repeated full stroke test..."
+                      className="w-full rounded-lg border border-emerald-900/60 bg-black/60 px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+                    />
+                  </div>
                 </div>
               </div>
             </div>

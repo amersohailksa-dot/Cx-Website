@@ -35,6 +35,12 @@ import { api } from '../services/api';
 import { ATPCode, CASActivity, Discipline, DisciplineType } from '../types';
 import * as XLSX from 'xlsx';
 
+const parseCASNumber = (actNum?: string): number => {
+  if (!actNum) return 999999;
+  const match = actNum.match(/\d+/);
+  return match ? parseInt(match[0], 10) : 999999;
+};
+
 export const CASManager: React.FC = () => {
   const { user, broadcastRefresh, triggerRefresh, selectedProjectId, projects } = useAuth();
   const { casActivities: liveCAS, tasks: liveTasks, equipment: liveEquipment, realtimeConnected } = useRealtime();
@@ -427,6 +433,14 @@ export const CASManager: React.FC = () => {
             (c.activityNumber || '').toLowerCase().includes(s)
         );
       }
+
+      // Strict numerical serial sorting for CAS Master Schedule
+      filtered.sort((a, b) => {
+        const numA = parseCASNumber(a.activityNumber);
+        const numB = parseCASNumber(b.activityNumber);
+        if (numA !== numB) return numA - numB;
+        return (a.activityNumber || '').localeCompare(b.activityNumber || '');
+      });
 
       setTotal(filtered.length);
       setItems(filtered.slice(page * pageSize, (page + 1) * pageSize));

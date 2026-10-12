@@ -25,6 +25,8 @@ import {
   TestExecution,
   User,
   UserSettings,
+  canonicalTag,
+  parseCASNumber,
 } from '../src/types.js';
 
 // Load Firebase configuration
@@ -199,20 +201,51 @@ class FirestoreService {
       });
       const equipment = Array.from(eqMap.values());
 
-      // 15. CAS Activities (Read from chunks and deduplicate)
+      // 15. CAS Activities (Read from chunks and deduplicate strictly)
       const casSnap = await getDocs(collection(firestore, 'casActivities'));
       const casMap = new Map<string, CASActivity>();
       casSnap.forEach((d) => {
         const data = d.data();
         if (Array.isArray(data.items)) {
           for (const it of data.items) {
-            if (it && it.id) casMap.set(it.id, it as CASActivity);
+            if (it && it.id) {
+              const tag = canonicalTag(it.equipmentTag);
+              const subType = it.atpSubType || '';
+              const logicalKey = `${it.projectId || ''}__${tag}__${it.atpCode}__${subType}`;
+              if (!casMap.has(it.id) && !casMap.has(logicalKey)) {
+                casMap.set(it.id, it as CASActivity);
+                casMap.set(logicalKey, it as CASActivity);
+              }
+            }
           }
         } else if (data.id && data.activityNumber) {
-          casMap.set(data.id, data as CASActivity);
+          const it = data as CASActivity;
+          const tag = canonicalTag(it.equipmentTag);
+          const subType = it.atpSubType || '';
+          const logicalKey = `${it.projectId || ''}__${tag}__${it.atpCode}__${subType}`;
+          if (!casMap.has(it.id) && !casMap.has(logicalKey)) {
+            casMap.set(it.id, it);
+            casMap.set(logicalKey, it);
+          }
         }
       });
-      const casActivities = Array.from(casMap.values());
+      // Filter out duplicate map values
+      const seenIds = new Set<string>();
+      const casActivities: CASActivity[] = [];
+      for (const item of casMap.values()) {
+        if (!seenIds.has(item.id)) {
+          seenIds.add(item.id);
+          casActivities.push(item);
+        }
+      }
+
+      // Strict numerical serial sorting
+      casActivities.sort((a, b) => {
+        const numA = parseCASNumber(a.activityNumber);
+        const numB = parseCASNumber(b.activityNumber);
+        if (numA !== numB) return numA - numB;
+        return (a.activityNumber || '').localeCompare(b.activityNumber || '');
+      });
 
       console.log(
         `[Firestore] Successfully loaded from Cloud Firestore: ${users.length} users, ${projects.length} projects, ${assignments.length} tasks, ${equipment.length} equipment units, ${Object.keys(userSettings).length} user settings.`
@@ -340,7 +373,7 @@ class FirestoreService {
         await setDoc(doc(firestore, 'equipment', `chunk_${i}`), {
           chunkIndex: i,
           itemCount: slice.length,
-          items: slice,
+          items: cleanForFirestore(slice),
           updatedAt: new Date().toISOString(),
         });
       }
@@ -365,17 +398,23 @@ class FirestoreService {
   // CAS Activities chunking
   public async saveCASChunks(activities: CASActivity[]): Promise<void> {
     try {
-      const chunkCount = Math.ceil(activities.length / CAS_CHUNK_SIZE) || 1;
+      const sorted = [...activities].sort((a, b) => {
+        const numA = parseCASNumber(a.activityNumber);
+        const numB = parseCASNumber(b.activityNumber);
+        if (numA !== numB) return numA - numB;
+        return (a.activityNumber || '').localeCompare(b.activityNumber || '');
+      });
+      const chunkCount = Math.ceil(sorted.length / CAS_CHUNK_SIZE) || 1;
       for (let i = 0; i < chunkCount; i++) {
-        const slice = activities.slice(i * CAS_CHUNK_SIZE, (i + 1) * CAS_CHUNK_SIZE);
+        const slice = sorted.slice(i * CAS_CHUNK_SIZE, (i + 1) * CAS_CHUNK_SIZE);
         await setDoc(doc(firestore, 'casActivities', `chunk_${i}`), {
           chunkIndex: i,
           itemCount: slice.length,
-          items: slice,
+          items: cleanForFirestore(slice),
           updatedAt: new Date().toISOString(),
         });
       }
-      // Delete any leftover older chunks beyond chunkCount
+      // Delete any leftover older chunks beyond chunkCount, and remove lingering individual docs
       const existing = await getDocs(collection(firestore, 'casActivities'));
       for (const d of existing.docs) {
         if (d.id.startsWith('chunk_')) {
@@ -383,6 +422,9 @@ class FirestoreService {
           if (!isNaN(idx) && idx >= chunkCount) {
             await deleteDoc(d.ref);
           }
+        } else {
+          // Lingering individual doc - remove it to maintain single source of truth in chunks
+          await deleteDoc(d.ref).catch(() => {});
         }
       }
     } catch (err) {
@@ -527,11 +569,27 @@ class FirestoreService {
     }
   }
 
+  public async deleteExecution(executionId: string): Promise<void> {
+    try {
+      await deleteDoc(doc(firestore, 'executions', executionId));
+    } catch (err) {
+      console.error('[Firestore] Error deleting test execution:', err);
+    }
+  }
+
   public async saveApproval(approval: AdminApproval): Promise<void> {
     try {
       await setDoc(doc(firestore, 'approvals', approval.id), cleanForFirestore(approval));
     } catch (err) {
       console.error('[Firestore] Error saving approval:', err);
+    }
+  }
+
+  public async deleteApproval(approvalId: string): Promise<void> {
+    try {
+      await deleteDoc(doc(firestore, 'approvals', approvalId));
+    } catch (err) {
+      console.error('[Firestore] Error deleting approval:', err);
     }
   }
 
@@ -572,6 +630,14 @@ class FirestoreService {
       await setDoc(doc(firestore, 'notifications', notification.id), cleanForFirestore(notification));
     } catch (err) {
       console.error('[Firestore] Error saving notification:', err);
+    }
+  }
+
+  public async deleteNotification(notificationId: string): Promise<void> {
+    try {
+      await deleteDoc(doc(firestore, 'notifications', notificationId));
+    } catch (err) {
+      console.error('[Firestore] Error deleting notification:', err);
     }
   }
 

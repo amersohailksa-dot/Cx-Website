@@ -50,7 +50,7 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
   onNavigateToReview,
 }) => {
   const { user, triggerRefresh, broadcastRefresh } = useAuth();
-  const { tasks: liveTasks, teamMembers: liveUsers } = useRealtime();
+  const { tasks: liveTasks, teamMembers: liveUsers, realtimeConnected } = useRealtime();
   const [tasks, setTasks] = useState<TaskAssignment[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -73,7 +73,7 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
 
   // Instant reactive synchronization from Firestore real-time snapshot
   useEffect(() => {
-    if (liveTasks) {
+    if (liveTasks !== undefined) {
       setTasks(liveTasks);
       setLoading(false);
     }
@@ -87,14 +87,16 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
 
   const loadAssignments = async () => {
     try {
-      if (tasks.length === 0 && liveTasks.length === 0) setLoading(true);
+      if (tasks.length === 0 && (!liveTasks || liveTasks.length === 0)) setLoading(true);
       setError(null);
       const [asgList, chkList, userList] = await Promise.all([
         api.getAssignments(),
         api.getChecklists(),
         api.getUsers(),
       ]);
-      if (liveTasks.length === 0) setTasks(asgList);
+      if (!realtimeConnected) {
+        setTasks(asgList);
+      }
       setAllChecklists(chkList);
       setActiveUsers(userList.filter((u) => u.active));
     } catch (err: any) {
@@ -112,9 +114,11 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
   // Handle Delete / Remove Task
   const handleConfirmDelete = async () => {
     if (!deletingTaskId) return;
+    const targetId = deletingTaskId;
     try {
       setActionLoading(true);
-      await api.deleteAssignment(deletingTaskId);
+      setTasks((prev) => prev.filter((t) => t.id !== targetId));
+      await api.deleteAssignment(targetId);
       setDeletingTaskId(null);
       broadcastRefresh();
       await loadAssignments();

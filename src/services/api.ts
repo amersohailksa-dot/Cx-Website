@@ -304,6 +304,8 @@ class ApiService {
       proposedResult: 'Pass' | 'Fail' | 'Reschedule';
       photos: any[];
       documents: any[];
+      complianceStatus?: 'Complied' | 'Pending';
+      complianceNotes?: string;
     }
   ): Promise<{ assignment: TaskAssignment; execution: TestExecution }> {
     return this.request<{ assignment: TaskAssignment; execution: TestExecution }>(`/api/assignments/${id}/submit`, {
@@ -408,6 +410,10 @@ class ApiService {
 
   public async markAllNotificationsRead(): Promise<void> {
     await this.request('/api/notifications/read-all', { method: 'POST' });
+  }
+
+  public async deleteNotification(id: string): Promise<{ success: boolean }> {
+    return this.request<{ success: boolean }>(`/api/notifications/${id}`, { method: 'DELETE' });
   }
 
   // Audit Log

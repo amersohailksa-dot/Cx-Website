@@ -28,6 +28,27 @@ import { MEP_EQUIPMENT_LEGEND } from './mepLegend.js';
 import { realtimeHub } from './realtime.js';
 import { firestoreService } from './firestoreService.js';
 
+export function normalizeTag(tag?: string): string {
+  if (!tag) return '';
+  return tag.trim().toUpperCase();
+}
+
+export function canonicalTag(tag?: string): string {
+  if (!tag) return '';
+  return tag.trim().toUpperCase().replace(/(\D+)0*(\d+)/g, '$1$2');
+}
+
+export function parseCASNumber(activityNumber?: string): number {
+  if (!activityNumber) return Number.MAX_SAFE_INTEGER;
+  const match = activityNumber.match(/\d+/);
+  return match ? parseInt(match[0], 10) : Number.MAX_SAFE_INTEGER;
+}
+
+export function tagsMatch(tagA?: string, tagB?: string): boolean {
+  if (!tagA || !tagB) return false;
+  return canonicalTag(tagA) === canonicalTag(tagB);
+}
+
 interface DatabaseSchema {
   isInitialized?: boolean;
   isCleanZero?: boolean;
@@ -120,70 +141,53 @@ class DatabaseService {
         console.warn('[DB] Notice loading from Cloud Firestore:', firestoreErr);
       }
 
-      // Smart Merge: prevent data loss. For each entity, choose the more complete source
-      if (firestoreData || localData) {
-        const base = firestoreData || localData!;
-        const fallback = localData || firestoreData!;
-
+      // Single Source of Truth: When Cloud Firestore is active, it is the sole authoritative record
+      if (firestoreData) {
         this.db = {
           isInitialized: true,
-          users: (firestoreData?.users && firestoreData.users.length > 0) ? firestoreData.users : (fallback.users || []),
-          userCredentials: { ...(fallback.userCredentials || {}), ...(firestoreData?.userCredentials || {}) },
-          userSettings: { ...(fallback.userSettings || {}), ...(firestoreData?.userSettings || {}) },
-          systemSettings: firestoreData?.systemSettings || fallback.systemSettings,
-          activeSessions: { ...(fallback.activeSessions || {}), ...(firestoreData?.activeSessions || {}) },
-          // Choose whichever has projects
-          projects: (firestoreData?.projects && firestoreData.projects.length >= (fallback.projects?.length || 0))
-            ? firestoreData.projects
-            : (fallback.projects || []),
-          // Choose whichever has buildings
-          buildings: (firestoreData?.buildings && firestoreData.buildings.length >= (fallback.buildings?.length || 0))
-            ? firestoreData.buildings
-            : (fallback.buildings || []),
-          // Choose whichever has equipment
-          equipment: (firestoreData?.equipment && firestoreData.equipment.length >= (fallback.equipment?.length || 0))
-            ? firestoreData.equipment
-            : (fallback.equipment || []),
-          // Choose whichever has CAS activities
-          casActivities: (firestoreData?.casActivities && firestoreData.casActivities.length >= (fallback.casActivities?.length || 0))
-            ? firestoreData.casActivities
-            : (fallback.casActivities || []),
-          // Choose whichever has checklists
-          checklists: (firestoreData?.checklists && firestoreData.checklists.length >= (fallback.checklists?.length || 0))
-            ? firestoreData.checklists
-            : (fallback.checklists || []),
-          // Choose whichever has assignments
-          assignments: (firestoreData?.assignments && firestoreData.assignments.length >= (fallback.assignments?.length || 0))
-            ? firestoreData.assignments
-            : (fallback.assignments || []),
-          executions: (firestoreData?.executions && firestoreData.executions.length >= (fallback.executions?.length || 0))
-            ? firestoreData.executions
-            : (fallback.executions || []),
-          approvals: (firestoreData?.approvals && firestoreData.approvals.length >= (fallback.approvals?.length || 0))
-            ? firestoreData.approvals
-            : (fallback.approvals || []),
-          notifications: (firestoreData?.notifications && firestoreData.notifications.length >= (fallback.notifications?.length || 0))
-            ? firestoreData.notifications
-            : (fallback.notifications || []),
-          auditLog: (firestoreData?.auditLog && firestoreData.auditLog.length >= (fallback.auditLog?.length || 0))
-            ? firestoreData.auditLog
-            : (fallback.auditLog || []),
+          users: firestoreData.users && firestoreData.users.length > 0 ? firestoreData.users : (localData?.users || []),
+          userCredentials: { ...(localData?.userCredentials || {}), ...(firestoreData.userCredentials || {}) },
+          userSettings: { ...(localData?.userSettings || {}), ...(firestoreData.userSettings || {}) },
+          systemSettings: firestoreData.systemSettings || localData?.systemSettings,
+          activeSessions: { ...(localData?.activeSessions || {}), ...(firestoreData.activeSessions || {}) },
+          projects: firestoreData.projects || [],
+          buildings: firestoreData.buildings || [],
+          equipment: firestoreData.equipment || [],
+          casActivities: firestoreData.casActivities || [],
+          checklists: (firestoreData.checklists && firestoreData.checklists.length > 0) ? firestoreData.checklists : (localData?.checklists || []),
+          // Authoritative assignments from Firestore: never resurrect deleted tasks from stale disk data
+          assignments: firestoreData.assignments || [],
+          executions: firestoreData.executions || [],
+          approvals: firestoreData.approvals || [],
+          notifications: firestoreData.notifications || [],
+          auditLog: firestoreData.auditLog || [],
         };
         loaded = true;
-        console.log(`[DB] Successfully synchronized database state: ${this.db.users.length} users, ${this.db.projects.length} projects, ${this.db.equipment.length} equipment, ${this.db.casActivities.length} CAS activities.`);
-
-        // If local disk had more projects or equipment than Firestore, sync them to Firestore immediately
-        if (localData?.equipment && localData.equipment.length > (firestoreData?.equipment?.length || 0)) {
-          firestoreService.saveEquipmentChunks(this.db.equipment).catch((err) => console.error('[Firestore] Error syncing equipment:', err));
-        }
-        if (localData?.casActivities && localData.casActivities.length > (firestoreData?.casActivities?.length || 0)) {
-          firestoreService.saveCASChunks(this.db.casActivities).catch((err) => console.error('[Firestore] Error syncing CAS:', err));
-        }
-        if (localData?.projects && localData.projects.length > (firestoreData?.projects?.length || 0)) {
-          for (const p of this.db.projects) {
-            firestoreService.saveProject(p).catch((err) => console.error('[Firestore] Error syncing project:', err));
-          }
-        }
+        console.log(`[DB] Successfully loaded authoritative state from Cloud Firestore: ${this.db.users.length} users, ${this.db.projects.length} projects, ${this.db.assignments.length} assignments, ${this.db.equipment.length} equipment, ${this.db.casActivities.length} CAS activities.`);
+        // Immediately overwrite local disk backup so stale records (deleted tasks) never persist on disk
+        this.persistLocalOnly();
+      } else if (localData) {
+        // Fallback to local disk ONLY when Cloud Firestore is offline or completely uninitialized
+        this.db = {
+          isInitialized: true,
+          users: localData.users || [],
+          userCredentials: localData.userCredentials || {},
+          userSettings: localData.userSettings || {},
+          systemSettings: localData.systemSettings,
+          activeSessions: localData.activeSessions || {},
+          projects: localData.projects || [],
+          buildings: localData.buildings || [],
+          equipment: localData.equipment || [],
+          casActivities: localData.casActivities || [],
+          checklists: localData.checklists || [],
+          assignments: localData.assignments || [],
+          executions: localData.executions || [],
+          approvals: localData.approvals || [],
+          notifications: localData.notifications || [],
+          auditLog: localData.auditLog || [],
+        };
+        loaded = true;
+        console.log(`[DB] Loaded local disk fallback state: ${this.db.users.length} users, ${this.db.assignments.length} assignments.`);
       }
 
       // Ensure database is initialized with admin user if empty
@@ -217,6 +221,12 @@ class DatabaseService {
 
       // Deduplicate equipment dictionary to ensure single clean unit in scope
       await this.deduplicateEquipment();
+
+      // Deduplicate CAS activities to ensure single activity per phase per unit
+      await this.deduplicateCASActivities();
+
+      // Sanitize orphaned executions and approvals whose tasks were deleted
+      await this.sanitizeOrphanedExecutionsAndApprovals();
 
       // Sanitize any orphaned CAS activities and synchronize equipment status with existing assignments
       await this.sanitizeOrphanedCASAndEquipment();
@@ -367,9 +377,89 @@ class DatabaseService {
     }
   }
 
+  public async deduplicateCASActivities(): Promise<void> {
+    if (!this.db.casActivities || this.db.casActivities.length === 0) return;
+    const seen = new Map<string, CASActivity>();
+    const cleaned: CASActivity[] = [];
+
+    for (const cas of this.db.casActivities) {
+      if (!cas || !cas.equipmentTag) continue;
+      const tag = canonicalTag(cas.equipmentTag);
+      const subType = cas.atpSubType || '';
+      const idKey = cas.id;
+      const logicalKey = `${cas.projectId || ''}::${tag}::${cas.atpCode}::${subType}`;
+
+      if (!seen.has(idKey) && !seen.has(logicalKey)) {
+        seen.set(idKey, cas);
+        seen.set(logicalKey, cas);
+        cleaned.push(cas);
+      } else {
+        const existing = seen.get(logicalKey) || seen.get(idKey)!;
+        // Merge: if duplicate was active or non-planned while existing was Planned, carry over the active state
+        if (cas.status !== 'Planned' && existing.status === 'Planned') {
+          existing.status = cas.status;
+          existing.activeAssignmentId = cas.activeAssignmentId;
+        }
+      }
+    }
+
+    // Sort CAS activities in strict numerical serial order
+    cleaned.sort((a, b) => {
+      const numA = parseCASNumber(a.activityNumber);
+      const numB = parseCASNumber(b.activityNumber);
+      if (numA !== numB) return numA - numB;
+      return (a.activityNumber || '').localeCompare(b.activityNumber || '');
+    });
+
+    const isDifferent = cleaned.length !== this.db.casActivities.length || cleaned.some((c, i) => c.id !== this.db.casActivities[i]?.id);
+    this.db.casActivities = cleaned;
+    if (isDifferent) {
+      this.persist();
+      try {
+        await firestoreService.saveCASChunks(this.db.casActivities);
+      } catch (err) {
+        console.error('[Firestore] Error saving deduplicated CAS chunks:', err);
+      }
+    }
+  }
+
+  public async sanitizeOrphanedExecutionsAndApprovals(): Promise<void> {
+    const validAssignmentIds = new Set(this.db.assignments.map((a) => a.id));
+    let changed = false;
+
+    // 1. Sanitize executions whose assignment no longer exists
+    const orphanedExecutions = this.db.executions.filter((e) => !validAssignmentIds.has(e.assignmentId));
+    if (orphanedExecutions.length > 0) {
+      console.log(`[DB Sanitization] Removing ${orphanedExecutions.length} orphaned test executions whose tasks were deleted.`);
+      this.db.executions = this.db.executions.filter((e) => validAssignmentIds.has(e.assignmentId));
+      for (const ex of orphanedExecutions) {
+        firestoreService.deleteExecution(ex.id).catch(() => {});
+        realtimeHub.broadcast('execution:deleted', { executionId: ex.id });
+      }
+      changed = true;
+    }
+
+    // 2. Sanitize approvals whose assignment no longer exists
+    const orphanedApprovals = this.db.approvals.filter((ap) => !validAssignmentIds.has(ap.assignmentId));
+    if (orphanedApprovals.length > 0) {
+      console.log(`[DB Sanitization] Removing ${orphanedApprovals.length} orphaned admin approvals whose tasks were deleted.`);
+      this.db.approvals = this.db.approvals.filter((ap) => validAssignmentIds.has(ap.assignmentId));
+      for (const ap of orphanedApprovals) {
+        firestoreService.deleteApproval(ap.id).catch(() => {});
+        realtimeHub.broadcast('approval:deleted', { approvalId: ap.id });
+      }
+      changed = true;
+    }
+
+    if (changed) {
+      this.persist();
+    }
+  }
+
   public async sanitizeOrphanedCASAndEquipment(): Promise<void> {
     if (!this.db.casActivities) return;
     let changed = false;
+    let casChanged = false;
 
     // 1. Sanitize CAS Activities whose linked tasks were deleted or cancelled
     for (const cas of this.db.casActivities) {
@@ -379,7 +469,7 @@ class DatabaseService {
             a.status !== 'Cancelled' &&
             (a.id === cas.activeAssignmentId ||
               a.casActivityId === cas.id ||
-              ((a.equipmentTag || '').trim().toUpperCase() === (cas.equipmentTag || '').trim().toUpperCase() &&
+              (tagsMatch(a.equipmentTag, cas.equipmentTag) &&
                 a.atpCode === cas.atpCode &&
                 (!a.projectId || !cas.projectId || a.projectId === cas.projectId)))
         );
@@ -391,6 +481,7 @@ class DatabaseService {
           cas.status = 'Planned';
           cas.activeAssignmentId = undefined;
           changed = true;
+          casChanged = true;
           firestoreService.saveCASActivity(cas).catch(() => {});
         }
       }
@@ -399,11 +490,10 @@ class DatabaseService {
     // 2. Recompute equipment status for all equipment units strictly based on non-cancelled assignments
     if (this.db.equipment && this.db.equipment.length > 0) {
       for (const eq of this.db.equipment) {
-        const eqTag = (eq.tag || '').trim().toUpperCase();
         const activeAsgs = this.db.assignments.filter(
           (a) =>
             (!eq.projectId || !a.projectId || a.projectId === eq.projectId) &&
-            (a.equipmentId === eq.id || (a.equipmentTag || '').trim().toUpperCase() === eqTag) &&
+            (a.equipmentId === eq.id || tagsMatch(a.equipmentTag, eq.tag)) &&
             a.status !== 'Cancelled'
         );
 
@@ -471,8 +561,11 @@ class DatabaseService {
       this.persist();
       try {
         await firestoreService.saveEquipmentChunks(this.db.equipment);
+        if (casChanged) {
+          await firestoreService.saveCASChunks(this.db.casActivities);
+        }
       } catch (err) {
-        console.error('[Firestore] Error saving sanitized equipment chunks:', err);
+        console.error('[Firestore] Error saving sanitized chunks:', err);
       }
     }
   }
@@ -1338,7 +1431,21 @@ class DatabaseService {
 
     let cas = data.casActivityId ? this.db.casActivities.find((c) => c.id === data.casActivityId) : undefined;
     if (!cas && eq) {
-      cas = this.db.casActivities.find((c) => c.equipmentId === eq.id && c.atpCode === data.atpCode);
+      cas = this.db.casActivities.find(
+        (c) =>
+          c.equipmentId === eq.id &&
+          c.atpCode === data.atpCode &&
+          (c.atpSubType || null) === (data.atpSubType || null)
+      );
+    }
+    if (!cas && data.equipmentTag) {
+      cas = this.db.casActivities.find(
+        (c) =>
+          (!data.projectId || !c.projectId || c.projectId === data.projectId) &&
+          tagsMatch(c.equipmentTag, data.equipmentTag) &&
+          c.atpCode === data.atpCode &&
+          (c.atpSubType || null) === (data.atpSubType || null)
+      );
     }
 
     const equipmentTag = data.equipmentTag || eq?.tag || cas?.equipmentTag || 'EQ-UNIT';
@@ -1459,6 +1566,9 @@ class DatabaseService {
     if (cas) {
       cas.status = 'Assigned';
       cas.activeAssignmentId = newAssignment.id;
+      firestoreService.saveCASActivity(cas).catch(() => {});
+      firestoreService.saveCASChunks(this.db.casActivities).catch(() => {});
+      realtimeHub.broadcast('cas:updated', { cas });
     }
 
     // Recompute Equipment status and phase progression
@@ -1684,33 +1794,56 @@ class DatabaseService {
 
     this.persist();
     firestoreService.saveEquipment(eq).catch((err) => console.error('[Firestore] Error saving equipment on recompute:', err));
+    firestoreService.saveEquipmentChunks(this.db.equipment).catch((err) => console.error('[Firestore] Error saving equipment chunks on recompute:', err));
     realtimeHub.broadcast('equipment:updated', { equipment: eq });
     return eq;
   }
 
-  public deleteAssignment(adminUser: User, assignmentId: string): { success: boolean; message: string } {
+  public async deleteAssignment(adminUser: User, assignmentId: string): Promise<{ success: boolean; message: string }> {
     const idx = this.db.assignments.findIndex((a) => a.id === assignmentId);
     if (idx === -1) throw new Error('Assignment not found');
     const asg = this.db.assignments[idx];
 
-    // 1. Remove any test executions & approvals for this assignment
-    this.db.executions = this.db.executions.filter((e) => e.assignmentId !== asg.id);
-    this.db.approvals = this.db.approvals.filter((ap) => ap.assignmentId !== asg.id);
+    // 1. Remove & delete in Firestore any test executions & approvals for this assignment
+    const toDeleteExecutions = this.db.executions.filter(
+      (e) => e.assignmentId === asg.id || (tagsMatch(e.equipmentTag, asg.equipmentTag) && !this.db.assignments.some(other => other.id !== asg.id && other.id === e.assignmentId))
+    );
+    const toDeleteApprovals = this.db.approvals.filter(
+      (ap) => ap.assignmentId === asg.id || ap.retestAssignmentId === asg.id
+    );
+    this.db.executions = this.db.executions.filter((e) => !toDeleteExecutions.some(d => d.id === e.id));
+    this.db.approvals = this.db.approvals.filter((ap) => !toDeleteApprovals.some(d => d.id === ap.id));
 
-    // 2. Remove assignment from database FIRST so remaining calculations are clean
+    for (const ex of toDeleteExecutions) {
+      await firestoreService.deleteExecution(ex.id).catch((err) => console.error('[Firestore] Error deleting execution:', err));
+      realtimeHub.broadcast('execution:deleted', { executionId: ex.id });
+    }
+    for (const ap of toDeleteApprovals) {
+      await firestoreService.deleteApproval(ap.id).catch((err) => console.error('[Firestore] Error deleting approval:', err));
+      realtimeHub.broadcast('approval:deleted', { approvalId: ap.id });
+    }
+
+    // 2. Remove & delete any notifications associated with this assignment
+    const toDeleteNotifications = this.db.notifications.filter((n) => n.assignmentId === asg.id);
+    this.db.notifications = this.db.notifications.filter((n) => n.assignmentId !== asg.id);
+    for (const n of toDeleteNotifications) {
+      await firestoreService.deleteNotification(n.id).catch(() => {});
+    }
+
+    // 3. Remove assignment from database FIRST so remaining calculations are clean
     this.db.assignments.splice(idx, 1);
 
-    // 3. Reset CAS activity status back to Planned for any CAS activities linked to this assignment or equipment+phase
-    const eqTag = (asg.equipmentTag || '').trim().toUpperCase();
+    // 4. Reset CAS activity status back to Planned for any CAS activities linked to this assignment or equipment+phase
     const affectedCasList = this.db.casActivities.filter(
       (c) =>
         c.id === asg.casActivityId ||
         c.activeAssignmentId === asg.id ||
-        ((c.equipmentTag || '').trim().toUpperCase() === eqTag &&
+        (tagsMatch(c.equipmentTag, asg.equipmentTag) &&
           c.atpCode === asg.atpCode &&
           (!asg.projectId || !c.projectId || c.projectId === asg.projectId))
     );
 
+    let casUpdated = false;
     for (const cas of affectedCasList) {
       const hasOtherAsg = this.db.assignments.some(
         (other) =>
@@ -1718,7 +1851,7 @@ class DatabaseService {
           other.status !== 'Cancelled' &&
           (other.casActivityId === cas.id ||
             other.id === cas.activeAssignmentId ||
-            ((other.equipmentTag || '').trim().toUpperCase() === eqTag &&
+            (tagsMatch(other.equipmentTag, cas.equipmentTag) &&
               other.atpCode === cas.atpCode &&
               (!other.projectId || !cas.projectId || other.projectId === cas.projectId)))
       );
@@ -1726,12 +1859,17 @@ class DatabaseService {
       if (!hasOtherAsg) {
         cas.status = 'Planned';
         cas.activeAssignmentId = undefined;
-        firestoreService.saveCASActivity(cas).catch(() => {});
+        casUpdated = true;
+        await firestoreService.saveCASActivity(cas).catch(() => {});
         realtimeHub.broadcast('cas:updated', { cas });
       }
     }
 
-    // 4. Recompute equipment status back to Planned for this phase and overall
+    if (casUpdated) {
+      await firestoreService.saveCASChunks(this.db.casActivities).catch(() => {});
+    }
+
+    // 5. Recompute equipment status back to Planned for this phase and overall
     this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
 
     // Notify technician of task removal
@@ -1756,12 +1894,13 @@ class DatabaseService {
     );
 
     this.persist();
-    firestoreService.deleteAssignment(asg.id).catch((err) => console.error('[Firestore] Error deleting assignment:', err));
+    await firestoreService.deleteAssignment(asg.id).catch((err) => console.error('[Firestore] Error deleting assignment:', err));
+    await firestoreService.saveEquipmentChunks(this.db.equipment).catch((err) => console.error('[Firestore] Error saving equipment chunks on delete:', err));
 
     // Broadcast real-time event
     realtimeHub.broadcast('assignment:deleted', { assignmentId: asg.id, assignedToUserId: asg.assignedToUserId });
 
-    return { success: true, message: `Task for ${asg.equipmentTag} (${asg.atpCode}) has been successfully removed.` };
+    return { success: true, message: `Task for ${asg.equipmentTag} (${asg.atpCode}) has been successfully removed and moved back to Planned.` };
   }
 
   public resetAssignmentsToZero(adminUser?: User): { success: boolean; message: string } {
@@ -1895,6 +2034,8 @@ class DatabaseService {
       proposedResult: 'Pass' | 'Fail' | 'Reschedule';
       photos: any[];
       documents: any[];
+      complianceStatus?: 'Complied' | 'Pending';
+      complianceNotes?: string;
     }
   ): { assignment: TaskAssignment; execution: TestExecution } {
     const asg = this.db.assignments.find((a) => a.id === assignmentId);
@@ -1910,6 +2051,7 @@ class DatabaseService {
     }
 
     const now = new Date().toISOString();
+    const isResubmission = asg.status === 'Returned for Correction' || !!asg.adminComment;
 
     let exec = this.db.executions.find((e) => e.assignmentId === assignmentId);
     if (!exec) {
@@ -1943,6 +2085,15 @@ class DatabaseService {
       exec.status = 'Submitted';
     }
 
+    if (isResubmission || data.complianceStatus) {
+      asg.complianceStatus = data.complianceStatus || 'Complied';
+      asg.compliedAt = now;
+      if (data.complianceNotes) asg.complianceNotes = data.complianceNotes;
+      exec.complianceStatus = asg.complianceStatus;
+      exec.compliedAt = now;
+      if (data.complianceNotes) exec.complianceNotes = data.complianceNotes;
+    }
+
     // Set assignment status to "Submitted for Review"
     asg.status = 'Submitted for Review';
     asg.updatedAt = now;
@@ -1955,7 +2106,7 @@ class DatabaseService {
     }
 
     const eqOnSubmit = this.db.equipment.find(
-      (e) => (e.id === asg.equipmentId || e.tag.toUpperCase() === asg.equipmentTag.toUpperCase()) && (!asg.projectId || e.projectId === asg.projectId)
+      (e) => (e.id === asg.equipmentId || tagsMatch(e.tag, asg.equipmentTag)) && (!asg.projectId || e.projectId === asg.projectId)
     );
     if (eqOnSubmit) {
       eqOnSubmit.status = 'Testing';
@@ -1966,12 +2117,21 @@ class DatabaseService {
     }
 
     // Notify Administrator immediately
-    this.notifyAdmin(
-      'New Test Submitted for Review',
-      `${user.fullName} submitted test evidence for ${asg.equipmentTag} (${asg.atpCode}) with ${data.photos.length} photos. Proposed Result: ${data.proposedResult}.`,
-      'submission',
-      asg.id
-    );
+    if (isResubmission) {
+      this.notifyAdmin(
+        'Correction Resubmitted for Approval',
+        `${user.fullName} completed corrections (Status: Complied) for ${asg.equipmentTag} (${asg.atpCode}). Evidence and checklist resubmitted for official approval.`,
+        'submission',
+        asg.id
+      );
+    } else {
+      this.notifyAdmin(
+        'New Test Submitted for Review',
+        `${user.fullName} submitted test evidence for ${asg.equipmentTag} (${asg.atpCode}) with ${data.photos.length} photos. Proposed Result: ${data.proposedResult}.`,
+        'submission',
+        asg.id
+      );
+    }
 
     this.logAudit(
       user,
@@ -2039,6 +2199,13 @@ class DatabaseService {
     };
 
     if (data.decision === 'Approve–Pass') {
+      if (asg.status === 'Returned for Correction') {
+        throw new Error('Cannot approve a task that is currently "Returned for Correction". The technician must first rectify the issue, record compliance, and resubmit to Admin.');
+      }
+      if (['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed'].includes(asg.status)) {
+        throw new Error('This task has already been officially approved as PASS and completed. It cannot be approved again.');
+      }
+
       asg.status = 'Completed–Pass';
       asg.active = false;
       asg.updatedAt = now;
@@ -2160,6 +2327,13 @@ class DatabaseService {
         `nt-approval-${approval.id}`
       );
     } else if (data.decision === 'Reschedule') {
+      if (asg.status === 'Returned for Correction') {
+        throw new Error('Cannot reschedule a task that is currently "Returned for Correction". The technician must first rectify the issue, record compliance, and resubmit.');
+      }
+      if (['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed'].includes(asg.status)) {
+        throw new Error('This task has already been officially approved as PASS and completed.');
+      }
+
       asg.status = 'Rescheduled';
       if (data.newScheduledDate) {
         asg.scheduledDate = data.newScheduledDate;
@@ -2179,6 +2353,10 @@ class DatabaseService {
         `nt-approval-${approval.id}`
       );
     } else if (data.decision === 'Return for Correction') {
+      if (['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed'].includes(asg.status)) {
+        throw new Error('This task has already been officially approved as PASS and completed. It cannot be returned for correction.');
+      }
+
       const comment = data.remarks?.trim() || 'Evidence returned for correction and verification revisions.';
       asg.status = 'Returned for Correction';
       asg.updatedAt = now;
@@ -2186,11 +2364,22 @@ class DatabaseService {
       asg.adminFeedback = comment;
       asg.adminApprovalId = approval.id;
       asg.returnedAt = now;
+      asg.complianceStatus = 'Pending';
+      asg.compliedAt = undefined;
+      asg.complianceNotes = undefined;
+
+      if (cas) {
+        cas.status = 'In Progress';
+        firestoreService.saveCASActivity(cas).catch(() => {});
+      }
 
       if (exec) {
         exec.status = 'Draft';
         exec.adminComment = comment;
         exec.adminFeedback = comment;
+        exec.complianceStatus = 'Pending';
+        exec.compliedAt = undefined;
+        exec.complianceNotes = undefined;
         firestoreService.saveExecution(exec).catch((err) => console.error('[Firestore] Error saving exec on return:', err));
       }
 
@@ -2300,6 +2489,24 @@ class DatabaseService {
     this.db.notifications.filter((n) => n.userId === userId).forEach((n) => (n.read = true));
     this.persist();
     return true;
+  }
+
+  public async deleteNotification(userId: string, notificationId: string): Promise<boolean> {
+    const idx = this.db.notifications.findIndex(
+      (n) => n.id === notificationId && (n.userId === userId || userId === 'usr-admin')
+    );
+    if (idx !== -1) {
+      const n = this.db.notifications[idx];
+      this.db.notifications.splice(idx, 1);
+      this.persist();
+      try {
+        await firestoreService.deleteNotification(n.id);
+      } catch (err) {
+        console.error('[Firestore] Error deleting notification:', err);
+      }
+      return true;
+    }
+    return false;
   }
 
   // ==========================================
@@ -2578,6 +2785,13 @@ class DatabaseService {
         (c.description && c.description.toLowerCase().includes(s))
       );
     }
+    // Strict numerical sorting for CAS Master Schedule
+    list.sort((a, b) => {
+      const numA = parseCASNumber(a.activityNumber);
+      const numB = parseCASNumber(b.activityNumber);
+      if (numA !== numB) return numA - numB;
+      return (a.activityNumber || '').localeCompare(b.activityNumber || '');
+    });
     const total = list.length;
     const offset = query?.offset || 0;
     const limit = query?.limit || 100;
@@ -2739,7 +2953,7 @@ class DatabaseService {
 
     // Check if equipment already exists in this project
     let eq = this.db.equipment.find(
-      (e) => e.projectId === projectId && e.tag.toUpperCase() === tag
+      (e) => e.projectId === projectId && tagsMatch(e.tag, tag)
     );
 
     if (!eq) {
@@ -2771,6 +2985,26 @@ class DatabaseService {
         eq.atpPhases.push(data.atpCode);
         realtimeHub.broadcast('equipment:updated', { equipment: eq });
       }
+    }
+
+    // Duplicate prevention: check if CAS activity already exists for this equipment + atpCode in this project
+    const existingCas = this.db.casActivities.find(
+      (c) =>
+        c.projectId === projectId &&
+        tagsMatch(c.equipmentTag, tag) &&
+        c.atpCode === data.atpCode &&
+        (c.atpSubType || null) === (data.atpSubType || null)
+    );
+
+    if (existingCas) {
+      if (data.plannedStartDate) existingCas.plannedStartDate = data.plannedStartDate;
+      if (data.plannedFinishDate) existingCas.plannedFinishDate = data.plannedFinishDate;
+      if (data.plannedDate) existingCas.plannedDate = data.plannedDate;
+      if (data.description) existingCas.description = data.description;
+      this.persist();
+      firestoreService.saveCASActivity(existingCas).catch(() => {});
+      realtimeHub.broadcast('cas:updated', { cas: existingCas });
+      return existingCas;
     }
 
     // Generate Activity Number as CAS#<N>

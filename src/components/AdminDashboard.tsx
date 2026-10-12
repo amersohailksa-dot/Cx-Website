@@ -66,7 +66,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         api.getAssignments(),
       ]);
       if (!liveMetrics) setMetrics(m);
-      if (liveTasks.length === 0) {
+      if (!realtimeConnected) {
         const filtered =
           selectedProjectId && selectedProjectId !== 'All'
             ? asgs.filter((t) => t.projectId === selectedProjectId)
