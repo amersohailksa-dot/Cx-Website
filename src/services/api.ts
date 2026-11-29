@@ -6,12 +6,16 @@ import {
   Checklist,
   DashboardMetrics,
   Discipline,
+  EquipmentHistoryEntry,
   EquipmentItem,
   NotificationItem,
   Project,
   SystemSettings,
+  TWRDocument,
   TaskAssignment,
   TestExecution,
+  TestStage,
+  TestSubmissionRevision,
   User,
   UserSettings,
 } from '../types';
@@ -143,8 +147,19 @@ class ApiService {
     return this.request<EquipmentItem[]>(`/api/equipment?${q.toString()}`);
   }
 
-  public async getEquipmentDetails(id: string): Promise<{ equipment: EquipmentItem; cas: CASActivity[]; assignments: TaskAssignment[] }> {
-    return this.request<{ equipment: EquipmentItem; cas: CASActivity[]; assignments: TaskAssignment[] }>(`/api/equipment/${id}`);
+  public async getEquipmentDetails(id: string): Promise<{
+    equipment: EquipmentItem;
+    cas: CASActivity[];
+    assignments: TaskAssignment[];
+    twrDocuments: TWRDocument[];
+    testSubmissions: TestSubmissionRevision[];
+    history: EquipmentHistoryEntry[];
+  }> {
+    return this.request(`/api/equipment/${id}`);
+  }
+
+  public async getEquipmentHistory(id: string): Promise<EquipmentHistoryEntry[]> {
+    return this.request<EquipmentHistoryEntry[]>(`/api/equipment/${id}/history`);
   }
 
   // CAS Activities
@@ -241,13 +256,11 @@ class ApiService {
     execution?: TestExecution;
     checklist?: Checklist;
     approval?: AdminApproval;
+    twrDocuments?: TWRDocument[];
+    submissionRevisions?: TestSubmissionRevision[];
+    equipmentHistory?: EquipmentHistoryEntry[];
   }> {
-    return this.request<{
-      assignment: TaskAssignment;
-      execution?: TestExecution;
-      checklist?: Checklist;
-      approval?: AdminApproval;
-    }>(`/api/assignments/${id}`);
+    return this.request(`/api/assignments/${id}`);
   }
 
   public async createAssignment(data: any): Promise<TaskAssignment> {
@@ -306,18 +319,29 @@ class ApiService {
       documents: any[];
       complianceStatus?: 'Complied' | 'Pending';
       complianceNotes?: string;
+      testDate?: string;
+      testTime?: string;
+      twrDocumentId?: string;
     }
-  ): Promise<{ assignment: TaskAssignment; execution: TestExecution }> {
-    return this.request<{ assignment: TaskAssignment; execution: TestExecution }>(`/api/assignments/${id}/submit`, {
+  ): Promise<{ assignment: TaskAssignment; execution: TestExecution; submissionRevision?: TestSubmissionRevision }> {
+    return this.request(`/api/assignments/${id}/submit`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
   }
 
-  // Approvals
+  // Executions & Approvals
+  public async getExecutions(): Promise<TestExecution[]> {
+    return this.request<TestExecution[]>('/api/executions');
+  }
+
+  public async getApprovals(): Promise<AdminApproval[]> {
+    return this.request<AdminApproval[]>('/api/approvals');
+  }
+
   public async decideApproval(data: {
     assignmentId: string;
-    decision: 'Approve–Pass' | 'Approve–Fail' | 'Reschedule' | 'Return for Correction';
+    decision: 'Approve–Pass' | 'Approve–Fail' | 'Reschedule' | 'Return for Correction' | 'Request Retest';
     remarks: string;
     failureReason?: string;
     correctiveAction?: string;
@@ -332,6 +356,73 @@ class ApiService {
         body: JSON.stringify(data),
       }
     );
+  }
+
+  // TWR Cloud Document Management & Test Submissions
+  public async uploadTWR(payload: {
+    assignmentId: string;
+    originalFileName: string;
+    fileType: string;
+    contentBase64: string;
+    remarks?: string;
+  }): Promise<TWRDocument> {
+    return this.request<TWRDocument>('/api/twr/upload', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  public async getTWRDocuments(params?: {
+    projectId?: string;
+    equipmentName?: string;
+    equipmentTag?: string;
+    approvalStatus?: string;
+    search?: string;
+    latestOnly?: boolean;
+  }): Promise<TWRDocument[]> {
+    const q = new URLSearchParams();
+    if (params?.projectId) q.set('projectId', params.projectId);
+    if (params?.equipmentName) q.set('equipmentName', params.equipmentName);
+    if (params?.equipmentTag) q.set('equipmentTag', params.equipmentTag);
+    if (params?.approvalStatus) q.set('approvalStatus', params.approvalStatus);
+    if (params?.search) q.set('search', params.search);
+    if (params?.latestOnly) q.set('latestOnly', 'true');
+    return this.request<TWRDocument[]>(`/api/twr?${q.toString()}`);
+  }
+
+  public async getTestSubmissions(params?: {
+    projectId?: string;
+    equipmentId?: string;
+    assignmentId?: string;
+    testStage?: TestStage;
+  }): Promise<TestSubmissionRevision[]> {
+    const q = new URLSearchParams();
+    if (params?.projectId) q.set('projectId', params.projectId);
+    if (params?.equipmentId) q.set('equipmentId', params.equipmentId);
+    if (params?.assignmentId) q.set('assignmentId', params.assignmentId);
+    if (params?.testStage) q.set('testStage', params.testStage);
+    return this.request<TestSubmissionRevision[]>(`/api/test-submissions?${q.toString()}`);
+  }
+
+  public getTWRDownloadUrl(twrId: string): string {
+    return `/api/twr/${encodeURIComponent(twrId)}/download`;
+  }
+
+  public getTWRPreviewUrl(twrId: string): string {
+    return `/api/twr/${encodeURIComponent(twrId)}/preview`;
+  }
+
+  public async fetchTWRBlob(twrId: string, mode: 'download' | 'preview' = 'download'): Promise<Blob> {
+    const token = this.getToken();
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const url = mode === 'preview' ? this.getTWRPreviewUrl(twrId) : this.getTWRDownloadUrl(twrId);
+    const res = await fetch(url, { headers });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({ error: res.statusText }));
+      throw new Error(errData.error || `Failed to load TWR (${res.status})`);
+    }
+    return res.blob();
   }
 
   // Checklists

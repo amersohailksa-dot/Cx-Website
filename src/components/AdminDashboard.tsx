@@ -9,9 +9,11 @@ import {
   Eye,
   FileCheck2,
   FileSpreadsheet,
+  FolderOpen,
   Layers,
   PlusCircle,
   RefreshCw,
+  ShieldCheck,
   TrendingUp,
   Users,
   Wrench,
@@ -34,7 +36,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onSelectAssignmentForReview,
 }) => {
   const { triggerRefresh, selectedProjectId, projects } = useAuth();
-  const { tasks: liveTasks, metrics: liveMetrics, equipment: liveEquipment, realtimeConnected, lastSyncTime } = useRealtime();
+  const { tasks: liveTasks, metrics: liveMetrics, equipment: liveEquipment, twrDocuments: liveTwrs, realtimeConnected } = useRealtime();
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
   const [recentAssignments, setRecentAssignments] = useState<TaskAssignment[]>([]);
   const [loading, setLoading] = useState(false);
@@ -143,7 +145,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               Project: {currentProjectName}
             </span>
             <span className="flex items-center space-x-1 rounded bg-emerald-950/60 px-2 py-0.5 text-[10px] font-mono text-emerald-300 border border-emerald-800/40">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
               <span>Firestore Live Snapshot Sync</span>
             </span>
           </div>
@@ -240,14 +242,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* Approved Pass - Links to Equipment Dictionary */}
         <div
           onClick={() => onNavigate('equipment')}
-          className="cursor-pointer rounded-xl border border-emerald-950/60 bg-emerald-950/20 p-4 shadow-sm border-l-2 border-l-emerald-500 hover:border-emerald-500/60 hover:bg-emerald-950/40 transition-all group"
+          className="cursor-pointer rounded-xl border border-emerald-500/35 bg-emerald-950/20 p-4 shadow-sm hover:border-emerald-500/60 hover:bg-emerald-950/40 transition-all group"
           title="Click to view completed equipment units"
         >
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-emerald-400">Approved Pass</span>
             <CheckCircle2 className="h-4 w-4 text-emerald-400 group-hover:scale-110 transition-transform" />
           </div>
-          <div className="mt-2 text-2xl font-bold font-mono text-emerald-300 tracking-tight">
+          <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-emerald-300 tracking-tight">
             {m.totalApprovedPass}
           </div>
           <div className="mt-1 flex items-center justify-between text-[11px] text-emerald-500/80 group-hover:text-emerald-400">
@@ -259,7 +261,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* Retest / Failed - Links to Task Queue */}
         <div
           onClick={() => onNavigate('assign')}
-          className="cursor-pointer rounded-xl border border-red-950/60 bg-red-950/20 p-4 shadow-sm border-l-2 border-l-red-500 hover:border-red-500/60 hover:bg-red-950/40 transition-all group"
+          className="cursor-pointer rounded-xl border border-red-500/35 bg-red-950/20 p-4 shadow-sm hover:border-red-500/60 hover:bg-red-950/40 transition-all group"
           title="Click to view items requiring re-testing"
         >
           <div className="flex items-center justify-between">
@@ -348,6 +350,147 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Two-Stage Commissioning & TWR Cloud Workflow Strip */}
+      {(() => {
+        const wf = m.workflowBreakdown || {
+          totalEquipment: liveEquipment?.length || 0,
+          internalAssigned: 0,
+          internalInProgress: 0,
+          internalPendingReview: 0,
+          internalPassed: 0,
+          internalFailed: 0,
+          internalReturnedOrRetest: 0,
+          readyForConsultantInspection: 0,
+          consultantAssigned: 0,
+          consultantInProgress: 0,
+          consultantPendingReview: 0,
+          consultantPassed: 0,
+          consultantFailed: 0,
+          consultantReturnedOrRetest: 0,
+          twrUploadedPendingApproval: (liveTwrs || []).filter(
+            (t) =>
+              t.isLatestRevision !== false &&
+              (t.approvalStatus === 'Uploaded — Pending Submission' ||
+                t.approvalStatus === 'Submitted for Consultant Review')
+          ).length,
+          twrApprovedCount: (liveTwrs || []).filter(
+            (t) => t.isLatestRevision !== false && t.approvalStatus === 'Consultant Test — Passed'
+          ).length,
+          fullyPassedAndClosed: 0,
+        };
+
+        return (
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 shadow-sm">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-slate-800 pb-3">
+              <div>
+                <div className="flex items-center space-x-2">
+                  <ShieldCheck className="h-4 w-4 text-cyan-400" />
+                  <h3 className="text-sm font-semibold text-white">
+                    Two-Stage Commissioning &amp; TWR Workflow Status
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Live unique-equipment progression across Stage 1 (Internal Test) and Stage 2 (Consultant Test &amp; Cloud TWR).
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => onNavigate('twr-repository')}
+                  className="whitespace-nowrap shrink-0 flex items-center space-x-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-semibold text-cyan-300 hover:border-cyan-500/40 hover:bg-slate-800 transition-colors"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>Open TWR Repository</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+              <div
+                onClick={() => onNavigate('review')}
+                className="cursor-pointer rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 hover:border-amber-500/40 hover:bg-slate-900 transition-all group"
+              >
+                <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+                  <span>Stage 1: Internal Review</span>
+                  <ArrowUpRight className="h-3 w-3 text-slate-500 group-hover:text-amber-400" />
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-amber-300">
+                  {wf.internalPendingReview}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500">
+                  Passed: <span className="font-mono text-slate-300">{wf.internalPassed}</span> • Active:{' '}
+                  <span className="font-mono text-slate-300">{wf.internalAssigned + wf.internalInProgress}</span>
+                </div>
+              </div>
+
+              <div
+                onClick={() => onNavigate('equipment')}
+                className="cursor-pointer rounded-xl border border-cyan-500/30 bg-cyan-950/20 p-3.5 hover:border-cyan-400/60 hover:bg-cyan-950/35 transition-all group"
+              >
+                <div className="flex items-center justify-between text-[11px] font-semibold text-cyan-300">
+                  <span>Ready for Consultant</span>
+                  <ArrowUpRight className="h-3 w-3 text-cyan-400" />
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-cyan-200">
+                  {wf.readyForConsultantInspection}
+                </div>
+                <div className="mt-1 text-[11px] text-cyan-400/80">
+                  Internal passed, Stage 2 unlocked
+                </div>
+              </div>
+
+              <div
+                onClick={() => onNavigate('review')}
+                className="cursor-pointer rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 hover:border-amber-500/40 hover:bg-slate-900 transition-all group"
+              >
+                <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+                  <span>Stage 2: Consultant Review</span>
+                  <ArrowUpRight className="h-3 w-3 text-slate-500 group-hover:text-amber-400" />
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-amber-300">
+                  {wf.consultantPendingReview}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500">
+                  In execution:{' '}
+                  <span className="font-mono text-slate-300">{wf.consultantAssigned + wf.consultantInProgress}</span>
+                </div>
+              </div>
+
+              <div
+                onClick={() => onNavigate('twr-repository')}
+                className="cursor-pointer rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 hover:border-cyan-500/40 hover:bg-slate-900 transition-all group"
+              >
+                <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+                  <span>TWR Pending Approval</span>
+                  <ArrowUpRight className="h-3 w-3 text-slate-500 group-hover:text-cyan-400" />
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-white">
+                  {wf.twrUploadedPendingApproval}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500">
+                  Approved TWRs: <span className="font-mono text-emerald-400">{wf.twrApprovedCount}</span>
+                </div>
+              </div>
+
+              <div
+                onClick={() => onNavigate('equipment')}
+                className="cursor-pointer rounded-xl border border-emerald-500/35 bg-emerald-950/20 p-3.5 hover:border-emerald-400/60 hover:bg-emerald-950/35 transition-all group"
+              >
+                <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-400">
+                  <span>Fully Passed &amp; Closed</span>
+                  <ArrowUpRight className="h-3 w-3 text-emerald-400" />
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-emerald-300">
+                  {wf.fullyPassedAndClosed}
+                </div>
+                <div className="mt-1 text-[11px] text-emerald-400/80">
+                  of <span className="font-mono">{wf.totalEquipment.toLocaleString()}</span> units closed
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Per-Discipline Breakdown Table (Mandated by Prompt) */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 shadow-sm">
@@ -467,13 +610,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     {asg.atpCode.replace('ATP-', '')}
                   </div>
                   <div>
-                    <div className="flex items-center space-x-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono text-xs font-bold text-white group-hover:text-cyan-300 transition-colors">{asg.equipmentTag}</span>
                       <span className="text-slate-500">•</span>
                       <span className="text-xs text-slate-300">{asg.equipmentName}</span>
-                      <span className="rounded bg-slate-800 px-1.5 py-0.2 text-[10px] font-mono text-cyan-400">
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-mono text-cyan-400">
                         {asg.atpCode} {asg.atpSubType ? `(${asg.atpSubType})` : ''}
                       </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold border ${
+                          (asg.testStage || 'Internal') === 'Consultant'
+                            ? 'bg-cyan-950/70 text-cyan-300 border-cyan-500/30'
+                            : 'bg-slate-800 text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        {(asg.testStage || 'Internal') === 'Consultant' ? 'Stage 2: Consultant' : 'Stage 1: Internal'}
+                      </span>
+                      {asg.latestTwrDocumentId && (
+                        <span className="rounded bg-emerald-950/60 px-1.5 py-0.5 text-[10px] font-mono text-emerald-300 border border-emerald-500/30">
+                          TWR Uploaded
+                        </span>
+                      )}
                     </div>
                     <div className="mt-1 flex items-center space-x-3 text-[11px] text-slate-400">
                       <span>Assigned to: <strong className="text-slate-300">{asg.assignedToName}</strong></span>

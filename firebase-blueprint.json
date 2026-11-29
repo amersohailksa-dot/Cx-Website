@@ -83,6 +83,12 @@
         "location": { "type": "string", "maxLength": 256 },
         "status": { "type": "string", "maxLength": 64 },
         "atpPhases": { "type": "array" },
+        "internalTestStatus": { "type": "string", "maxLength": 64 },
+        "consultantTestStatus": { "type": "string", "maxLength": 64 },
+        "overallCommissioningStatus": { "type": "string", "maxLength": 64 },
+        "latestTwrDocumentId": { "type": "string", "maxLength": 128 },
+        "latestTwrFileName": { "type": "string", "maxLength": 256 },
+        "latestTwrRevision": { "type": "number" },
         "createdAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "projectId", "tag", "name", "discipline"]
@@ -154,7 +160,11 @@
         "submittedAt": { "type": "string", "maxLength": 64 },
         "completedAt": { "type": "string", "maxLength": 64 },
         "rejectionReason": { "type": "string", "maxLength": 2000 },
-        "remarks": { "type": "string", "maxLength": 2000 }
+        "remarks": { "type": "string", "maxLength": 2000 },
+        "testStage": { "type": "string", "enum": ["Internal", "Consultant"] },
+        "linkedInternalAssignmentId": { "type": "string", "maxLength": 128 },
+        "latestTwrDocumentId": { "type": "string", "maxLength": 128 },
+        "submissionRevisionCount": { "type": "number" }
       },
       "required": ["id", "projectId", "equipmentTag", "discipline", "atpCode", "assignedToUserId", "status"]
     },
@@ -189,6 +199,11 @@
         "readings": { "type": "array" },
         "photos": { "type": "array" },
         "notes": { "type": "string", "maxLength": 4000 },
+        "testStage": { "type": "string", "enum": ["Internal", "Consultant"] },
+        "testDate": { "type": "string", "maxLength": 64 },
+        "testTime": { "type": "string", "maxLength": 32 },
+        "twrDocumentId": { "type": "string", "maxLength": 128 },
+        "submissionRevisionNumber": { "type": "number" },
         "completedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "assignmentId", "technicianUserId", "status"]
@@ -201,8 +216,10 @@
         "id": { "type": "string", "maxLength": 128 },
         "assignmentId": { "type": "string", "maxLength": 128 },
         "executionId": { "type": "string", "maxLength": 128 },
-        "decision": { "type": "string", "enum": ["Approved", "Conditionally_Approved", "Rejected", "Re-test_Required"] },
+        "testStage": { "type": "string", "enum": ["Internal", "Consultant"] },
+        "decision": { "type": "string", "enum": ["Approve–Pass", "Approve–Fail", "Reschedule", "Return for Correction", "Request Retest", "Approved", "Conditionally_Approved", "Rejected", "Re-test_Required"] },
         "comments": { "type": "string", "maxLength": 2000 },
+        "twrDocumentId": { "type": "string", "maxLength": 128 },
         "decidedByUserId": { "type": "string", "maxLength": 128 },
         "decidedByName": { "type": "string", "maxLength": 128 },
         "decidedAt": { "type": "string", "maxLength": 64 }
@@ -322,6 +339,91 @@
         "createdAt": { "type": "number" }
       },
       "required": ["id", "userId"]
+    },
+    "TWRDocument": {
+      "title": "TWRDocument",
+      "description": "Test Witness Report document metadata linked to Consultant Test",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "projectName": { "type": "string", "maxLength": 256 },
+        "equipmentId": { "type": "string", "maxLength": 128 },
+        "equipmentName": { "type": "string", "maxLength": 256 },
+        "equipmentTag": { "type": "string", "maxLength": 128 },
+        "testType": { "type": "string", "maxLength": 64 },
+        "assignmentId": { "type": "string", "maxLength": 128 },
+        "uploadedByUserId": { "type": "string", "maxLength": 128 },
+        "uploadedByName": { "type": "string", "maxLength": 128 },
+        "uploadedAt": { "type": "string", "maxLength": 64 },
+        "originalFileName": { "type": "string", "maxLength": 256 },
+        "storedFilePath": { "type": "string", "maxLength": 512 },
+        "logicalFolderPath": { "type": "string", "maxLength": 512 },
+        "storageBackend": { "type": "string", "maxLength": 32 },
+        "fileType": { "type": "string", "maxLength": 128 },
+        "fileSizeBytes": { "type": "number" },
+        "revisionNumber": { "type": "number" },
+        "isLatestRevision": { "type": "boolean" },
+        "approvalStatus": { "type": "string", "maxLength": 64 },
+        "adminReviewerName": { "type": "string", "maxLength": 128 },
+        "approvalDateTime": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "projectId", "equipmentId", "equipmentTag", "assignmentId", "originalFileName"]
+    },
+    "TWRFileChunk": {
+      "title": "TWRFileChunk",
+      "description": "Cloud-persisted base64 chunk of uploaded TWR document",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "twrId": { "type": "string", "maxLength": 128 },
+        "chunkIndex": { "type": "number" },
+        "totalChunks": { "type": "number" },
+        "dataBase64": { "type": "string", "maxLength": 900000 }
+      },
+      "required": ["id", "twrId", "chunkIndex", "dataBase64"]
+    },
+    "TestSubmissionRevision": {
+      "title": "TestSubmissionRevision",
+      "description": "Stage-separated submission revision snapshot for Internal & Consultant tests",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "testStage": { "type": "string", "enum": ["Internal", "Consultant"] },
+        "revisionNumber": { "type": "number" },
+        "assignmentId": { "type": "string", "maxLength": 128 },
+        "executionId": { "type": "string", "maxLength": 128 },
+        "equipmentId": { "type": "string", "maxLength": 128 },
+        "equipmentTag": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "submittedByUserId": { "type": "string", "maxLength": 128 },
+        "submittedByName": { "type": "string", "maxLength": 128 },
+        "submittedAt": { "type": "string", "maxLength": 64 },
+        "proposedResult": { "type": "string", "maxLength": 32 },
+        "approvalStatus": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "testStage", "revisionNumber", "assignmentId", "equipmentId"]
+    },
+    "EquipmentHistoryEntry": {
+      "title": "EquipmentHistoryEntry",
+      "description": "Chronological equipment testing and TWR audit trail",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "equipmentId": { "type": "string", "maxLength": 128 },
+        "equipmentTag": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "assignmentId": { "type": "string", "maxLength": 128 },
+        "testStage": { "type": "string", "maxLength": 32 },
+        "action": { "type": "string", "maxLength": 128 },
+        "previousStatus": { "type": "string", "maxLength": 128 },
+        "newStatus": { "type": "string", "maxLength": 128 },
+        "performedByUserId": { "type": "string", "maxLength": 128 },
+        "performedByName": { "type": "string", "maxLength": 128 },
+        "performedByRole": { "type": "string", "maxLength": 32 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "equipmentId", "projectId", "action", "timestamp"]
     }
   },
   "firestore": {
@@ -392,6 +494,22 @@
     "/test/{testId}": {
       "schema": "TestConnection",
       "description": "Firestore connectivity verification probe"
+    },
+    "/twrDocuments/{twrId}": {
+      "schema": "TWRDocument",
+      "description": "Cloud TWR document metadata records"
+    },
+    "/twrFileChunks/{chunkId}": {
+      "schema": "TWRFileChunk",
+      "description": "Cloud-stored binary chunks for TWR documents"
+    },
+    "/testSubmissions/{submissionId}": {
+      "schema": "TestSubmissionRevision",
+      "description": "Immutable per-revision Internal and Consultant test submission records"
+    },
+    "/equipmentHistory/{historyId}": {
+      "schema": "EquipmentHistoryEntry",
+      "description": "Chronological equipment test & TWR audit history"
     }
   }
 }

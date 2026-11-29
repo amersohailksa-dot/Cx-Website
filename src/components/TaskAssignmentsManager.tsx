@@ -50,7 +50,7 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
   onNavigateToReview,
 }) => {
   const { user, triggerRefresh, broadcastRefresh } = useAuth();
-  const { tasks: liveTasks, teamMembers: liveUsers, realtimeConnected } = useRealtime();
+  const { tasks: liveTasks, teamMembers: liveUsers, twrDocuments: liveTwrs, refreshAll } = useRealtime();
   const [tasks, setTasks] = useState<TaskAssignment[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -58,6 +58,7 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
   // Filters
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [disciplineFilter, setDisciplineFilter] = useState<string>('All');
+  const [stageFilter, setStageFilter] = useState<string>('All');
   const [statusFilter, setStatusFilter] = useState<string>('All');
   const [priorityFilter, setPriorityFilter] = useState<string>('All');
 
@@ -90,13 +91,11 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
       if (tasks.length === 0 && (!liveTasks || liveTasks.length === 0)) setLoading(true);
       setError(null);
       const [asgList, chkList, userList] = await Promise.all([
-        api.getAssignments(),
+        api.getAssignments({ projectId: 'All' }),
         api.getChecklists(),
         api.getUsers(),
       ]);
-      if (!realtimeConnected) {
-        setTasks(asgList);
-      }
+      setTasks(asgList);
       setAllChecklists(chkList);
       setActiveUsers(userList.filter((u) => u.active));
     } catch (err: any) {
@@ -120,6 +119,7 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
       setTasks((prev) => prev.filter((t) => t.id !== targetId));
       await api.deleteAssignment(targetId);
       setDeletingTaskId(null);
+      await refreshAll();
       broadcastRefresh();
       await loadAssignments();
     } catch (err: any) {
@@ -161,10 +161,11 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
       (t.instructions || '').toLowerCase().includes(searchQuery.toLowerCase());
 
     const matchesDisc = disciplineFilter === 'All' || t.discipline === disciplineFilter;
+    const matchesStage = stageFilter === 'All' || (t.testStage || 'Internal') === stageFilter;
     const matchesStatus = statusFilter === 'All' || t.status === statusFilter;
     const matchesPriority = priorityFilter === 'All' || t.priority === priorityFilter;
 
-    return matchesSearch && matchesDisc && matchesStatus && matchesPriority;
+    return matchesSearch && matchesDisc && matchesStage && matchesStatus && matchesPriority;
   });
 
   // Metrics
@@ -267,6 +268,17 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
             <option value="ICT">ICT</option>
           </select>
 
+          {/* Test Stage */}
+          <select
+            value={stageFilter}
+            onChange={(e) => setStageFilter(e.target.value)}
+            className="rounded-xl border border-slate-700/80 bg-slate-950 px-3 py-2 text-xs text-slate-300 focus:border-cyan-500 focus:outline-none"
+          >
+            <option value="All">All Stages</option>
+            <option value="Internal">Stage 1: Internal Test</option>
+            <option value="Consultant">Stage 2: Consultant Test</option>
+          </select>
+
           {/* Status */}
           <select
             value={statusFilter}
@@ -327,6 +339,10 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
             const displayTag = task.equipmentTag && task.equipmentTag !== 'undefined' ? task.equipmentTag : 'MEP Equipment';
             const displayName = task.equipmentName && task.equipmentName !== 'undefined' ? task.equipmentName : 'Equipment Unit';
             const displayTitle = task.taskTitle && task.taskTitle !== 'undefined' ? task.taskTitle : `${displayTag} - ${task.atpCode} Testing`;
+            const stage = task.testStage || 'Internal';
+            const linkedTwr =
+              (liveTwrs || []).find((w) => w.id === task.latestTwrDocumentId) ||
+              (liveTwrs || []).find((w) => w.assignmentId === task.id && w.isLatestRevision);
 
             return (
               <div
@@ -337,28 +353,38 @@ export const TaskAssignmentsManager: React.FC<TaskAssignmentsManagerProps> = ({
                   {/* Card Header: Tag, ATP, Status */}
                   <div className="flex items-start justify-between gap-3">
                     <div>
-                      <div className="flex items-center space-x-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-base font-bold text-white tracking-wide">
                           {displayTag}
                         </span>
                         <span
                           className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${
-                            task.discipline === 'Mechanical'
-                              ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20'
-                              : task.discipline === 'Electrical'
-                              ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
-                              : 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                            stage === 'Consultant'
+                              ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
+                              : 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
                           }`}
                         >
-                          {task.discipline}
+                          {stage} Test
                         </span>
-                        <span className="rounded-md bg-slate-800 px-2 py-0.5 font-mono text-[10px] font-bold text-cyan-400 border border-slate-700">
-                          {task.atpCode} {task.atpSubType ? `(${task.atpSubType})` : ''}
+                        <span className="text-[11px] text-slate-400">
+                          {task.discipline} · <span className="font-mono text-cyan-400">{task.atpCode} {task.atpSubType ? `(${task.atpSubType})` : ''}</span>
                         </span>
                       </div>
                       <h4 className="mt-1 text-xs font-semibold text-slate-300">
                         {displayName}
                       </h4>
+                      {stage === 'Consultant' && (
+                        <div className="mt-1 text-[11px] text-slate-400">
+                          TWR Document:{' '}
+                          {linkedTwr ? (
+                            <span className="text-emerald-400 font-medium">
+                              {linkedTwr.originalFileName} (Rev {linkedTwr.revisionNumber})
+                            </span>
+                          ) : (
+                            <span className="text-amber-400">Not Uploaded Yet</span>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-col items-end space-y-1">

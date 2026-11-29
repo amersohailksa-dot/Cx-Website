@@ -6,12 +6,16 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
+  Download,
+  Eye,
   FileSpreadsheet,
   FileText,
+  History,
   Image as ImageIcon,
   Info,
   MessageSquare,
   Plus,
+  RefreshCw,
   Sparkles,
   Trash2,
   Upload,
@@ -19,12 +23,20 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { doc, onSnapshot } from 'firebase/firestore';
-import { db } from '../services/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
-import { AdminApproval, Attachment, Checklist, ChecklistItem, ChecklistResponseValue, TaskAssignment, TestExecution } from '../types';
+import {
+  AdminApproval,
+  Attachment,
+  Checklist,
+  ChecklistItem,
+  ChecklistResponseValue,
+  TWRDocument,
+  TaskAssignment,
+  TestExecution,
+  TestSubmissionRevision,
+} from '../types';
 
 interface TestExecutionModalProps {
   assignmentId: string;
@@ -34,7 +46,7 @@ interface TestExecutionModalProps {
 
 export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignmentId, onClose, onSuccess }) => {
   const { broadcastRefresh } = useAuth();
-  const { approvals: liveApprovals, tasks: liveTasks } = useRealtime();
+  const { approvals: liveApprovals, tasks: liveTasks, twrDocuments: liveTwrs, testSubmissions: liveSubmissions } = useRealtime();
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -43,15 +55,28 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
   const [checklist, setChecklist] = useState<Checklist | null>(null);
   const [execution, setExecution] = useState<TestExecution | null>(null);
   const [approval, setApproval] = useState<AdminApproval | null>(null);
+  const [twrDocuments, setTwrDocuments] = useState<TWRDocument[]>([]);
+  const [submissionRevisions, setSubmissionRevisions] = useState<TestSubmissionRevision[]>([]);
 
   // Form State
   const [responses, setResponses] = useState<Record<string, { result: 'Pass' | 'Fail' | 'N/A'; measuredValue?: string; remarks?: string }>>({});
   const [generalRemarks, setGeneralRemarks] = useState('');
   const [proposedResult, setProposedResult] = useState<'Pass' | 'Fail' | 'Reschedule'>('Pass');
+  const [testDate, setTestDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+  const [testTime, setTestTime] = useState<string>(() => new Date().toTimeString().slice(0, 5));
   const [photos, setPhotos] = useState<Attachment[]>([]);
   const [documents, setDocuments] = useState<Attachment[]>([]);
   const [complianceStatus, setComplianceStatus] = useState<'Complied' | 'Pending'>('Complied');
   const [complianceNotes, setComplianceNotes] = useState('');
+
+  // TWR Upload & Preview State
+  const [uploadingTwr, setUploadingTwr] = useState(false);
+  const [twrRemarks, setTwrRemarks] = useState('');
+  const [twrPreviewModal, setTwrPreviewModal] = useState<{
+    doc: TWRDocument;
+    blobUrl: string;
+  } | null>(null);
+  const [loadingPreviewId, setLoadingPreviewId] = useState<string | null>(null);
 
   // Load Task, Checklist & Approval Details
   useEffect(() => {
@@ -62,6 +87,10 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
         setAssignment(data.assignment);
         setExecution(data.execution || null);
         setApproval(data.approval || null);
+        setTwrDocuments(data.twrDocuments || []);
+        setSubmissionRevisions(data.submissionRevisions || []);
+        if (data.execution?.testDate) setTestDate(data.execution.testDate);
+        if (data.execution?.testTime) setTestTime(data.execution.testTime);
 
         let chk = data.checklist;
         if (!chk || !chk.items || chk.items.length === 0) {
@@ -168,28 +197,6 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
     fetchData();
   }, [assignmentId]);
 
-  // Real-time synchronization directly from Firestore document
-  useEffect(() => {
-    if (!assignmentId) return;
-
-    // 1. Direct Firestore onSnapshot listener for this assignment
-    const asgRef = doc(db, 'assignments', assignmentId);
-    const unsub = onSnapshot(
-      asgRef,
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const liveData = snapshot.data() as TaskAssignment;
-          setAssignment((prev) => (prev ? { ...prev, ...liveData } : liveData));
-        }
-      },
-      (err) => {
-        console.warn('[Firestore] TestExecutionModal live assignment listener notice:', err);
-      }
-    );
-
-    return () => unsub();
-  }, [assignmentId]);
-
   // Sync with live approvals & tasks from RealtimeContext
   useEffect(() => {
     if (!assignmentId) return;
@@ -209,7 +216,21 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
         setApproval(matchAppr);
       }
     }
-  }, [liveTasks, liveApprovals, assignmentId]);
+
+    if (liveTwrs && liveTwrs.length > 0) {
+      const matchTwrs = liveTwrs.filter((t) => t.assignmentId === assignmentId);
+      if (matchTwrs.length > 0) {
+        setTwrDocuments(matchTwrs.sort((a, b) => (b.revisionNumber || 0) - (a.revisionNumber || 0)));
+      }
+    }
+
+    if (liveSubmissions && liveSubmissions.length > 0) {
+      const matchSubs = liveSubmissions.filter((s) => s.assignmentId === assignmentId);
+      if (matchSubs.length > 0) {
+        setSubmissionRevisions(matchSubs.sort((a, b) => (b.revisionNumber || 0) - (a.revisionNumber || 0)));
+      }
+    }
+  }, [liveTasks, liveApprovals, liveTwrs, liveSubmissions, assignmentId]);
 
   const handleResponseChange = (itemId: string, field: 'result' | 'measuredValue' | 'remarks', value: any) => {
     setResponses((prev) => ({
@@ -343,6 +364,82 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
     setPhotos((prev) => prev.map((p) => (p.id === photoId ? { ...p, caption } : p)));
   };
 
+  // Upload TWR — Consultant Test document
+  const handleTwrFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+    setUploadingTwr(true);
+    try {
+      const base64: string = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read selected TWR file'));
+        reader.readAsDataURL(file);
+      });
+
+      const uploadedDoc = await api.uploadTWR({
+        assignmentId,
+        originalFileName: file.name,
+        fileType: file.type || 'application/pdf',
+        contentBase64: base64,
+        remarks: twrRemarks.trim() || undefined,
+      });
+
+      setTwrDocuments((prev) => [
+        uploadedDoc,
+        ...prev.map((d) => ({ ...d, isLatestRevision: false })),
+      ]);
+      setTwrRemarks('');
+      broadcastRefresh();
+    } catch (err: any) {
+      setError(err.message || 'Failed to upload TWR — Consultant Test document');
+    } finally {
+      setUploadingTwr(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleOpenTwrPreview = async (twr: TWRDocument) => {
+    try {
+      setLoadingPreviewId(twr.id);
+      const blob = await api.fetchTWRBlob(twr.id, 'preview');
+      const blobUrl = URL.createObjectURL(blob);
+      setTwrPreviewModal({ doc: twr, blobUrl });
+    } catch (err: any) {
+      setError(err.message || 'Failed to preview TWR document');
+    } finally {
+      setLoadingPreviewId(null);
+    }
+  };
+
+  const handleDownloadTwr = async (twr: TWRDocument) => {
+    try {
+      const blob = await api.fetchTWRBlob(twr.id, 'download');
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = twr.originalFileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+    } catch (err: any) {
+      setError(err.message || 'Failed to download TWR document');
+    }
+  };
+
+  const closeTwrPreview = () => {
+    if (twrPreviewModal?.blobUrl) {
+      URL.revokeObjectURL(twrPreviewModal.blobUrl);
+    }
+    setTwrPreviewModal(null);
+  };
+
+  const isConsultantStage = (assignment?.testStage || 'Internal') === 'Consultant';
+  const latestTwrDoc =
+    twrDocuments.find((d) => d.isLatestRevision) || twrDocuments[0] || null;
+
   // Submit test for review
   const handleSubmit = async () => {
     setError(null);
@@ -350,6 +447,11 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
     // Validate minimum 3 photos
     if (photos.length < 3) {
       setError(`Minimum of 3 site photos are required as official commissioning evidence (Currently uploaded: ${photos.length}).`);
+      return;
+    }
+
+    if (isConsultantStage && proposedResult === 'Pass' && !latestTwrDoc) {
+      setError('TWR — Consultant Test attachment is mandatory before submitting Consultant Test as Pass.');
       return;
     }
 
@@ -370,6 +472,9 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
         documents,
         complianceStatus,
         complianceNotes,
+        testDate,
+        testTime,
+        twrDocumentId: latestTwrDoc?.id,
       });
 
       broadcastRefresh();
@@ -401,8 +506,17 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
               <Wrench className="h-5 w-5" />
             </div>
             <div>
-              <div className="flex items-center space-x-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-sm font-bold text-white">{assignment?.equipmentTag || 'EQ-UNIT'}</span>
+                <span
+                  className={`rounded px-2 py-0.5 text-[10px] font-bold uppercase ${
+                    isConsultantStage
+                      ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/40'
+                      : 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                  }`}
+                >
+                  {isConsultantStage ? 'Stage 2: Consultant Test' : 'Stage 1: Internal Test'}
+                </span>
                 <span className="rounded bg-cyan-950 px-2 py-0.5 font-mono text-[10px] font-bold text-cyan-400 border border-cyan-800/40">
                   {assignment?.atpCode} {assignment?.atpSubType ? `• ${assignment.atpSubType}` : ''}
                 </span>
@@ -453,7 +567,7 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
             <div className="rounded-xl border border-red-500/50 bg-gradient-to-r from-red-950/60 via-slate-900/90 to-amber-950/50 p-4 shadow-lg ring-1 ring-red-500/30">
               <div className="flex items-center justify-between border-b border-red-500/30 pb-2 mb-3">
                 <div className="flex items-center space-x-2 text-red-400">
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-red-400 animate-pulse" />
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-red-400" />
                   <span className="font-mono text-xs font-bold uppercase tracking-wider text-red-300">
                     Official Admin Review &amp; Retesting Directive
                   </span>
@@ -788,11 +902,165 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
             )}
           </div>
 
-          {/* Section 3: Proposed Result & General Remarks */}
+          {/* Section 3: TWR — Consultant Test Cloud Attachment (Consultant Stage Only) */}
+          {isConsultantStage && (
+            <div className="rounded-xl border border-indigo-500/40 bg-indigo-950/15 p-4 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono flex items-center gap-1.5">
+                    <FileText className="h-4 w-4 text-indigo-400" />
+                    <span>3. TWR — Consultant Test (Cloud Document Upload)</span>
+                  </h4>
+                  <p className="text-xs text-slate-300 mt-0.5">
+                    Upload the signed Test Witness Request (TWR) in PDF or supported document format. Stored in cloud archive under project &amp; equipment tag.
+                  </p>
+                </div>
+                <span className="text-[11px] font-mono font-semibold text-indigo-300">
+                  {latestTwrDoc
+                    ? `Uploaded · Rev ${latestTwrDoc.revisionNumber}`
+                    : 'Mandatory for Pass'}
+                </span>
+              </div>
+
+              {!latestTwrDoc && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-200 flex items-start gap-2">
+                  <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    <strong>TWR — Consultant Test attachment is mandatory before submitting Consultant Test as Pass.</strong>
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <input
+                    type="text"
+                    value={twrRemarks}
+                    onChange={(e) => setTwrRemarks(e.target.value)}
+                    placeholder="Optional TWR upload note (e.g. Signed by Consultant Witness Eng. Tariq)..."
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-400 focus:outline-none"
+                  />
+                </div>
+                <label className="cursor-pointer flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-500 transition-colors whitespace-nowrap">
+                  {uploadingTwr ? (
+                    <>
+                      <RefreshCw className="h-4 w-4 animate-spin" />
+                      <span>Uploading TWR...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Upload className="h-4 w-4" />
+                      <span>{latestTwrDoc ? 'Upload New TWR Rev' : 'Upload TWR — Consultant Test'}</span>
+                    </>
+                  )}
+                  <input
+                    id="twr-consultant-file-input"
+                    type="file"
+                    accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg"
+                    onChange={handleTwrFileUpload}
+                    disabled={uploadingTwr}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              {latestTwrDoc && (
+                <div className="rounded-xl border border-indigo-500/30 bg-slate-950/80 p-3.5 space-y-2 text-xs">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono font-bold text-white truncate">
+                          {latestTwrDoc.originalFileName}
+                        </span>
+                        <span className="text-[11px] font-mono text-indigo-300">
+                          Rev {latestTwrDoc.revisionNumber}
+                        </span>
+                        <span className="text-[11px] text-emerald-400 font-semibold">
+                          {latestTwrDoc.approvalStatus}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-[11px] text-slate-400 font-mono truncate">
+                        Folder: {latestTwrDoc.logicalFolderPath}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-400">
+                        Uploaded by {latestTwrDoc.uploadedByName} · {new Date(latestTwrDoc.uploadedAt).toLocaleString()} ·{' '}
+                        <span className="font-mono tabular-nums">{(latestTwrDoc.fileSizeBytes / 1024).toFixed(1)} KB</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenTwrPreview(latestTwrDoc)}
+                        disabled={loadingPreviewId === latestTwrDoc.id}
+                        className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <Eye className="h-3.5 w-3.5 text-indigo-400" />
+                        <span>{loadingPreviewId === latestTwrDoc.id ? 'Loading...' : 'Preview'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadTwr(latestTwrDoc)}
+                        className="flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-950/60 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-900/60 whitespace-nowrap"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>Download</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {twrDocuments.length > 1 && (
+                    <div className="pt-2 border-t border-slate-800 space-y-1">
+                      <div className="text-[11px] font-semibold text-slate-400">
+                        Prior TWR Revisions Preserved ({twrDocuments.length - 1}):
+                      </div>
+                      {twrDocuments.slice(1).map((oldTwr) => (
+                        <div key={oldTwr.id} className="flex items-center justify-between text-[11px] text-slate-400">
+                          <span className="truncate font-mono">
+                            Rev {oldTwr.revisionNumber}: {oldTwr.originalFileName} ({oldTwr.approvalStatus})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadTwr(oldTwr)}
+                            className="text-indigo-400 hover:text-indigo-300 font-semibold ml-2 shrink-0"
+                          >
+                            Download Rev {oldTwr.revisionNumber}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Section 4: Proposed Result, Test Date/Time & General Remarks */}
           <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 space-y-3">
             <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono">
-              3. Proposed Test Result &amp; Submission
+              {isConsultantStage ? '4.' : '3.'} Proposed Test Result, Date/Time &amp; Submission
             </h4>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">Test Date:</label>
+                <input
+                  type="date"
+                  value={testDate}
+                  onChange={(e) => setTestDate(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">Test Time:</label>
+                <input
+                  type="time"
+                  value={testTime}
+                  onChange={(e) => setTestTime(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
+                />
+              </div>
+            </div>
 
             <div className="flex flex-wrap items-center gap-3">
               <span className="text-xs text-slate-300 font-semibold">Propose Outcome to Admin:</span>
@@ -844,7 +1112,45 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
                 className="w-full rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-xs text-slate-200 placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
               />
             </div>
+
+            <p className="text-[11px] text-slate-400">
+              Note: Submitting as Pass places this {isConsultantStage ? 'Consultant' : 'Internal'} test into Admin Review — official equipment pass status updates only after Administrator approval.
+            </p>
           </div>
+
+          {/* Previous Submission Revisions Audit Trail (Never Overwritten) */}
+          {submissionRevisions.length > 0 && (
+            <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-200">
+                <History className="h-4 w-4 text-cyan-400" />
+                <span>Submission &amp; Revision Audit History ({submissionRevisions.length})</span>
+              </div>
+              <div className="space-y-2">
+                {submissionRevisions.map((rev) => (
+                  <div key={rev.id} className="rounded-lg border border-slate-800/80 bg-slate-900/60 p-3 text-xs space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-cyan-300">
+                        Rev {rev.revisionNumber} · {rev.testStage} Test ({rev.proposedResult})
+                      </span>
+                      <span className="text-[11px] font-semibold text-slate-300">
+                        {rev.approvalStatus}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Submitted by {rev.submittedByName} on {new Date(rev.submittedAt).toLocaleString()} (Test: {rev.testDate} {rev.testTime})
+                      {rev.twrFileName ? ` · TWR: ${rev.twrFileName} (Rev ${rev.twrRevisionNumber || 1})` : ''}
+                    </div>
+                    {rev.remarks && <div className="text-[11px] text-slate-300">Tech Note: {rev.remarks}</div>}
+                    {rev.adminRemarks && (
+                      <div className="text-[11px] text-amber-300">
+                        Admin ({rev.adminReviewerName || 'Reviewer'}): {rev.adminRemarks}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Modal Footer */}
@@ -852,6 +1158,8 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
           <div className="text-xs text-slate-400">
             {photos.length < 3 ? (
               <span className="text-amber-400">Attach {3 - photos.length} more photo(s) to unlock submission</span>
+            ) : isConsultantStage && proposedResult === 'Pass' && !latestTwrDoc ? (
+              <span className="text-amber-400">Upload TWR — Consultant Test document before submitting Pass</span>
             ) : (
               <span className="text-emerald-400 font-semibold">Evidence package ready for admin review</span>
             )}
@@ -870,15 +1178,75 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
               id="submit-test-for-review-btn"
               type="button"
               onClick={handleSubmit}
-              disabled={submitting || photos.length < 3}
-              className="flex items-center space-x-2 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 px-5 py-2 text-xs font-bold text-white shadow-lg shadow-cyan-500/25 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 transition-all"
+              disabled={submitting || photos.length < 3 || (isConsultantStage && proposedResult === 'Pass' && !latestTwrDoc)}
+              className="flex items-center space-x-2 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 px-5 py-2 text-xs font-bold text-white shadow-lg shadow-cyan-500/25 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 transition-all whitespace-nowrap shrink-0"
             >
               <CheckCircle2 className="h-4 w-4" />
-              <span>{submitting ? 'Submitting to Amersohail...' : 'Submit for Admin Review'}</span>
+              <span>
+                {submitting
+                  ? 'Submitting for Review...'
+                  : `Submit for ${isConsultantStage ? 'Consultant' : 'Internal'} Review`}
+              </span>
             </button>
           </div>
         </div>
       </div>
+
+      {/* Authenticated TWR Document Preview Lightbox */}
+      {twrPreviewModal && (
+        <div
+          className="fixed inset-0 z-60 flex items-center justify-center bg-black/90 p-4 backdrop-blur-sm"
+          onClick={closeTwrPreview}
+        >
+          <div
+            className="flex h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3">
+              <div className="min-w-0">
+                <h4 className="text-sm font-bold text-white truncate">
+                  {twrPreviewModal.doc.originalFileName} (Rev {twrPreviewModal.doc.revisionNumber})
+                </h4>
+                <p className="text-[11px] font-mono text-slate-400 truncate">
+                  {twrPreviewModal.doc.logicalFolderPath}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadTwr(twrPreviewModal.doc)}
+                  className="flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-950/60 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-900/60"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={closeTwrPreview}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 bg-slate-950 p-2 overflow-auto flex items-center justify-center">
+              {twrPreviewModal.doc.fileType.startsWith('image/') ? (
+                <img
+                  src={twrPreviewModal.blobUrl}
+                  alt={twrPreviewModal.doc.originalFileName}
+                  className="max-h-full max-w-full object-contain"
+                />
+              ) : (
+                <iframe
+                  src={twrPreviewModal.blobUrl}
+                  title={twrPreviewModal.doc.originalFileName}
+                  className="h-full w-full rounded-lg bg-white"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

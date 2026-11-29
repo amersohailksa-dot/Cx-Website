@@ -6,11 +6,13 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Download,
   ExternalLink,
   Eye,
   FileCheck2,
   FileText,
   HelpCircle,
+  History,
   Lock,
   Maximize2,
   MessageSquare,
@@ -25,7 +27,15 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
-import { AdminApproval, Attachment, Checklist, TaskAssignment, TestExecution } from '../types';
+import {
+  AdminApproval,
+  Attachment,
+  Checklist,
+  TWRDocument,
+  TaskAssignment,
+  TestExecution,
+  TestSubmissionRevision,
+} from '../types';
 
 interface ReviewApprovalsViewProps {
   initialAssignmentId?: string | null;
@@ -42,6 +52,7 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [assignments, setAssignments] = useState<TaskAssignment[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(initialAssignmentId || null);
+  const [stageFilter, setStageFilter] = useState<'All' | 'Internal' | 'Consultant'>('All');
 
   // Synchronize instantly from real-time snapshot
   useEffect(() => {
@@ -63,10 +74,14 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
     execution?: TestExecution;
     checklist?: Checklist;
     approval?: AdminApproval;
+    twrDocuments?: TWRDocument[];
+    submissionRevisions?: TestSubmissionRevision[];
   } | null>(null);
 
   // Decision Form State
-  const [decision, setDecision] = useState<'Approve–Pass' | 'Approve–Fail' | 'Reschedule' | 'Return for Correction'>('Approve–Pass');
+  const [decision, setDecision] = useState<
+    'Approve–Pass' | 'Approve–Fail' | 'Return for Correction' | 'Request Retest' | 'Reschedule'
+  >('Approve–Pass');
   const [remarks, setRemarks] = useState('');
   const [failureReason, setFailureReason] = useState('');
   const [correctiveAction, setCorrectiveAction] = useState('');
@@ -75,25 +90,32 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
   const [newScheduledTime, setNewScheduledTime] = useState('09:00');
   const [submittingDecision, setSubmittingDecision] = useState(false);
   const [decisionSuccess, setDecisionSuccess] = useState<string | null>(null);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
 
-  // Photo Lightbox
+  // Photo & TWR Lightbox
   const [previewPhoto, setPreviewPhoto] = useState<Attachment | null>(null);
+  const [twrPreviewModal, setTwrPreviewModal] = useState<{
+    doc: TWRDocument;
+    blobUrl: string;
+  } | null>(null);
+  const [loadingPreviewId, setLoadingPreviewId] = useState<string | null>(null);
 
   const loadSubmissions = async (preferredId?: string) => {
     try {
       setLoadingList(true);
-      const all = await api.getAssignments();
+      const all = await api.getAssignments({ projectId: 'All' });
       setAssignments(all);
 
-      const targetId = preferredId || selectedId;
-      if (targetId && all.some((a) => a.id === targetId)) {
-        setSelectedId(targetId);
+      if (all.length === 0) {
+        setSelectedId(null);
+        setDetail(null);
       } else {
-        const submitted = all.find((a) => a.status === 'Submitted for Review');
-        if (submitted) {
-          setSelectedId(submitted.id);
-        } else if (all.length > 0) {
-          setSelectedId(all[0].id);
+        const targetId = preferredId || selectedId;
+        if (targetId && all.some((a) => a.id === targetId)) {
+          setSelectedId(targetId);
+        } else {
+          const submitted = all.find((a) => a.status === 'Submitted for Review');
+          setSelectedId(submitted ? submitted.id : all[0].id);
         }
       }
     } catch (err) {
@@ -129,6 +151,7 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
         setFailureReason('');
         setCorrectiveAction('');
         setDecisionSuccess(null);
+        setDecisionError(null);
         if (data.assignment?.status === 'Returned for Correction') {
           setDecision('Return for Correction');
         } else {
@@ -144,34 +167,81 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
     loadDetail();
   }, [selectedId, triggerRefresh]);
 
+  const handleOpenTwrPreview = async (twr: TWRDocument) => {
+    try {
+      setLoadingPreviewId(twr.id);
+      setDecisionError(null);
+      const blob = await api.fetchTWRBlob(twr.id, 'preview');
+      const blobUrl = URL.createObjectURL(blob);
+      setTwrPreviewModal({ doc: twr, blobUrl });
+    } catch (err: any) {
+      setDecisionError(err.message || 'Failed to preview TWR document');
+    } finally {
+      setLoadingPreviewId(null);
+    }
+  };
+
+  const handleDownloadTwr = async (twr: TWRDocument) => {
+    try {
+      setDecisionError(null);
+      const blob = await api.fetchTWRBlob(twr.id, 'download');
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = twr.originalFileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+    } catch (err: any) {
+      setDecisionError(err.message || 'Failed to download TWR document');
+    }
+  };
+
+  const closeTwrPreview = () => {
+    if (twrPreviewModal?.blobUrl) {
+      URL.revokeObjectURL(twrPreviewModal.blobUrl);
+    }
+    setTwrPreviewModal(null);
+  };
+
   const handleDecisionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedId) return;
+    setDecisionError(null);
+    setDecisionSuccess(null);
 
     if (decision === 'Approve–Fail' && !failureReason.trim()) {
-      alert('Please specify the Failure Description.');
+      setDecisionError('Please specify the Failure Description.');
       return;
     }
 
-    if (decision === 'Return for Correction' && !remarks.trim()) {
-      alert('Please enter remarks explaining what needs to be corrected by the technician.');
+    if ((decision === 'Return for Correction' || decision === 'Request Retest') && !remarks.trim()) {
+      setDecisionError('Please enter remarks explaining what needs to be corrected or retested.');
       return;
     }
 
     if (decision === 'Reschedule' && !newScheduledDate) {
-      alert('Please choose the new scheduled date.');
+      setDecisionError('Please choose the new scheduled date.');
+      return;
+    }
+
+    const isConsultant = (detail?.assignment?.testStage || 'Internal') === 'Consultant';
+    const hasTwr = (detail?.twrDocuments?.length || 0) > 0;
+    if (decision === 'Approve–Pass' && isConsultant && !hasTwr) {
+      setDecisionError('Cannot approve Consultant Test as Pass without an uploaded TWR — Consultant Test document.');
       return;
     }
 
     setSubmittingDecision(true);
     try {
-      const res = await api.decideApproval({
+      await api.decideApproval({
         assignmentId: selectedId,
         decision,
         remarks: remarks || `Decision recorded as ${decision}`,
         failureReason,
         correctiveAction,
-        createRetest,
+        createRetest: decision === 'Request Retest' ? true : createRetest,
         newScheduledDate,
         newScheduledTime,
       });
@@ -184,18 +254,25 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
       const refreshed = await api.getAssignmentDetails(selectedId);
       setDetail(refreshed);
     } catch (err: any) {
-      alert(err.message || 'Failed to record approval decision');
+      setDecisionError(err.message || 'Failed to record approval decision');
     } finally {
       setSubmittingDecision(false);
     }
   };
 
-  const pendingSubmissions = assignments.filter((a) => a.status === 'Submitted for Review');
-  const otherAssignments = assignments.filter((a) => a.status !== 'Submitted for Review');
+  const stageFilteredAssignments = assignments.filter(
+    (a) => stageFilter === 'All' || (a.testStage || 'Internal') === stageFilter
+  );
+  const pendingSubmissions = stageFilteredAssignments.filter((a) => a.status === 'Submitted for Review');
+  const otherAssignments = stageFilteredAssignments.filter((a) => a.status !== 'Submitted for Review');
 
   const currentStatus = detail?.assignment?.status;
   const isApprovedPass = ['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed'].includes(currentStatus || '');
   const isReturnedForCorrection = currentStatus === 'Returned for Correction';
+  const detailStage = detail?.assignment?.testStage || 'Internal';
+  const detailTwrs = detail?.twrDocuments || [];
+  const latestTwr = detailTwrs.find((t) => t.isLatestRevision) || detailTwrs[0] || null;
+  const detailRevisions = detail?.submissionRevisions || [];
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 pb-16">
@@ -216,6 +293,24 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
             >
               <RefreshCw className="h-4 w-4" />
             </button>
+          </div>
+
+          {/* Stage Segmented Filter */}
+          <div className="mt-3 grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-950 p-1">
+            {(['All', 'Internal', 'Consultant'] as const).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setStageFilter(st)}
+                className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                  stageFilter === st
+                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {st === 'All' ? 'All Stages' : st}
+              </button>
+            ))}
           </div>
 
           <div className="mt-3 space-y-2">
@@ -239,10 +334,10 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
                       : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
                   }`}
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="font-mono text-xs font-bold text-white">{asg.equipmentTag}</span>
-                    <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-300 border border-amber-500/40">
-                      Needs Decision
+                    <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-amber-300 border border-amber-500/40 whitespace-nowrap">
+                      {(asg.testStage || 'Internal') === 'Consultant' ? 'Consultant Review' : 'Internal Review'}
                     </span>
                   </div>
                   <div className="mt-1 text-xs text-slate-300 line-clamp-1">{asg.equipmentName}</div>
@@ -270,10 +365,10 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
                       : 'border-slate-800/60 bg-slate-950/40 hover:bg-slate-800/40'
                   }`}
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="font-mono font-semibold text-slate-200">{asg.equipmentTag}</span>
                     <span
-                      className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                      className={`text-[10px] font-semibold px-1.5 py-0.5 rounded whitespace-nowrap ${
                         asg.status === 'Completed–Pass'
                           ? 'bg-emerald-950 text-emerald-400'
                           : asg.status === 'In Progress'
@@ -287,7 +382,7 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
                     </span>
                   </div>
                   <div className="mt-0.5 text-[11px] text-slate-400 truncate">
-                    {asg.atpCode} • {asg.assignedToName}
+                    {(asg.testStage || 'Internal')} · {asg.atpCode} · {asg.assignedToName}
                   </div>
                 </div>
               ))}
@@ -312,13 +407,22 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
             <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 shadow-sm">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
-                  <div className="flex items-center space-x-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-lg font-bold text-white">{detail.assignment.equipmentTag}</span>
+                    <span
+                      className={`rounded px-2 py-0.5 text-[11px] font-bold uppercase ${
+                        detailStage === 'Consultant'
+                          ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/40'
+                          : 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                      }`}
+                    >
+                      {detailStage === 'Consultant' ? 'Stage 2: Consultant Test' : 'Stage 1: Internal Test'}
+                    </span>
                     <span className="rounded bg-cyan-950 px-2 py-0.5 font-mono text-xs font-bold text-cyan-400 border border-cyan-800/40">
                       {detail.assignment.atpCode} {detail.assignment.atpSubType ? `• ${detail.assignment.atpSubType}` : ''}
                     </span>
                     <span
-                      className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                      className={`rounded px-2.5 py-0.5 text-xs font-semibold ${
                         detail.assignment.status === 'Submitted for Review'
                           ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                           : detail.assignment.status === 'Completed–Pass'
@@ -544,17 +648,142 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
               )}
             </div>
 
+            {/* TWR — Consultant Test Section (Consultant Stage) */}
+            {detailStage === 'Consultant' && (
+              <div className="rounded-2xl border border-indigo-500/40 bg-indigo-950/15 p-5 shadow-sm space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-500/20 pb-3">
+                  <div>
+                    <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono flex items-center gap-1.5">
+                      <FileText className="h-4 w-4 text-indigo-400" />
+                      <span>TWR — Consultant Test Cloud Document</span>
+                    </h4>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Required signed Test Witness Request (TWR) file before Consultant Test Pass approval.
+                    </p>
+                  </div>
+                  <span className="font-mono text-xs font-semibold text-indigo-300">
+                    {latestTwr ? `Rev ${latestTwr.revisionNumber} · ${latestTwr.approvalStatus}` : 'Missing TWR'}
+                  </span>
+                </div>
+
+                {!latestTwr ? (
+                  <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200 flex items-start gap-2">
+                    <ShieldAlert className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      No TWR — Consultant Test document is attached yet. Administrator <strong>Approve–Pass</strong> is blocked until the technician uploads the TWR document.
+                    </span>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-indigo-500/30 bg-slate-950/70 p-4 space-y-2.5 text-xs">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
+                        <div className="font-mono text-sm font-bold text-white truncate">
+                          {latestTwr.originalFileName}
+                        </div>
+                        <div className="mt-1 text-[11px] font-mono text-slate-400 truncate">
+                          Path: {latestTwr.logicalFolderPath}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-slate-400">
+                          Uploaded by <strong className="text-slate-200">{latestTwr.uploadedByName}</strong> on{' '}
+                          {new Date(latestTwr.uploadedAt).toLocaleString()} ·{' '}
+                          <span className="font-mono tabular-nums">{(latestTwr.fileSizeBytes / 1024).toFixed(1)} KB</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenTwrPreview(latestTwr)}
+                          disabled={loadingPreviewId === latestTwr.id}
+                          className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 whitespace-nowrap"
+                        >
+                          <Eye className="h-3.5 w-3.5 text-indigo-400" />
+                          <span>{loadingPreviewId === latestTwr.id ? 'Loading...' : 'Preview TWR'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadTwr(latestTwr)}
+                          className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 whitespace-nowrap"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>Download TWR</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {detailTwrs.length > 1 && (
+                      <div className="pt-2 border-t border-slate-800 space-y-1">
+                        <div className="text-[11px] font-semibold text-slate-400">
+                          All Preserved TWR Revisions ({detailTwrs.length}):
+                        </div>
+                        {detailTwrs.map((revDoc) => (
+                          <div key={revDoc.id} className="flex items-center justify-between text-[11px] text-slate-400">
+                            <span className="font-mono truncate">
+                              Rev {revDoc.revisionNumber}: {revDoc.originalFileName} ({revDoc.approvalStatus})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadTwr(revDoc)}
+                              className="text-indigo-400 hover:text-indigo-300 font-semibold ml-2 shrink-0"
+                            >
+                              Download
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Submission & Approval Revisions Timeline (Never Overwritten) */}
+            {detailRevisions.length > 0 && (
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 shadow-sm space-y-3">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                  <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono flex items-center gap-1.5">
+                    <History className="h-4 w-4 text-cyan-400" />
+                    <span>3. Submission &amp; Approval Revisions ({detailRevisions.length})</span>
+                  </h4>
+                  <span className="text-[11px] text-slate-400 font-mono">{detailStage} Stage</span>
+                </div>
+                <div className="space-y-2">
+                  {detailRevisions.map((rev) => (
+                    <div key={rev.id} className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono font-bold text-cyan-300">
+                          Rev {rev.revisionNumber} · Proposed: {rev.proposedResult}
+                        </span>
+                        <span className="text-[11px] font-semibold text-slate-300">{rev.approvalStatus}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Submitted by {rev.submittedByName} · {new Date(rev.submittedAt).toLocaleString()} (Test: {rev.testDate} {rev.testTime})
+                        {rev.twrFileName ? ` · TWR: ${rev.twrFileName} (Rev ${rev.twrRevisionNumber || 1})` : ''}
+                      </div>
+                      {rev.remarks && <p className="text-xs text-slate-300">Tech Remarks: {rev.remarks}</p>}
+                      {rev.adminRemarks && (
+                        <p className="text-xs text-amber-300">
+                          Admin ({rev.adminReviewerName || 'Reviewer'}): {rev.adminRemarks}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Admin Decision Console (Amersohail Approval Panel) */}
             <div className="rounded-2xl border border-cyan-900/50 bg-gradient-to-b from-slate-900 to-slate-950 p-5 shadow-xl space-y-4">
               <div className="border-b border-slate-800 pb-3">
                 <div className="flex items-center space-x-2">
                   <FileCheck2 className="h-5 w-5 text-cyan-400" />
                   <h4 className="text-sm font-bold text-white">
-                    Administrator Final Commissioning Decision
+                    Administrator {detailStage} Test Decision
                   </h4>
                 </div>
                 <p className="text-xs text-slate-400 mt-1">
-                  Amersohail approval gate: results stay out of official figures until you decide.
+                  {detailStage === 'Internal'
+                    ? 'Passing Stage 1 (Internal Test) automatically unlocks Ready for Inspection — Consultant.'
+                    : 'Passing Stage 2 (Consultant Test) with signed TWR marks the unit Fully Passed & Closed.'}
                 </p>
               </div>
 
@@ -565,6 +794,13 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
                 </div>
               )}
 
+              {decisionError && (
+                <div className="flex items-center space-x-2 rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-300">
+                  <AlertCircle className="h-4 w-4 text-red-400 shrink-0" />
+                  <span>{decisionError}</span>
+                </div>
+              )}
+
               {/* Decision Form or Locked Notice */}
               {isApprovedPass ? (
                 <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/20 p-5 text-center space-y-3">
@@ -572,14 +808,16 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
                     <CheckCircle2 className="h-6 w-6" />
                   </div>
                   <div>
-                    <h5 className="text-sm font-bold text-white">Officially Approved &amp; Completed</h5>
+                    <h5 className="text-sm font-bold text-white">
+                      {detailStage} Test Officially Approved &amp; Completed
+                    </h5>
                     <p className="text-xs text-slate-300 mt-1 max-w-md mx-auto">
-                      This task has been officially approved as PASS and recorded in the permanent commissioning registry. No further approval actions, reschedulings, or duplicate submissions are allowed.
+                      This {detailStage} Test has been officially approved as PASS and recorded in the permanent commissioning registry.
                     </p>
                   </div>
                   <div className="inline-flex items-center space-x-1.5 rounded-lg bg-emerald-950 px-3 py-1 text-xs font-mono font-bold text-emerald-400 border border-emerald-800">
                     <Lock className="h-3.5 w-3.5" />
-                    <span>LOCKED • COMPLETED COMMISSIONING RECORD</span>
+                    <span>LOCKED · {detailStage.toUpperCase()} TEST PASSED</span>
                   </div>
                 </div>
               ) : isReturnedForCorrection ? (
@@ -591,7 +829,7 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
                     <div>
                       <h5 className="text-sm font-bold text-white">Task Returned to Technician for Correction</h5>
                       <p className="text-xs text-orange-200 mt-1 leading-relaxed">
-                        This task was returned to <strong className="text-white">{detail.assignment.assignedToName}</strong> for field correction. Under the commissioning state machine, Admin cannot accept or approve this task as PASS until the team member completes the rectification, records compliance, and resubmits.
+                        This task was returned to <strong className="text-white">{detail.assignment.assignedToName}</strong> for field correction. Admin cannot accept or approve as PASS until the team member completes rectification and resubmits.
                       </p>
                     </div>
                   </div>
@@ -615,18 +853,19 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
                 </div>
               ) : (
                 <form onSubmit={handleDecisionSubmit} className="space-y-4">
-                  {/* 4 Decision Tabs */}
+                  {/* 5 Decision Tabs */}
                   <div>
                     <label className="block text-xs font-semibold text-slate-300 mb-2">
-                      Select Official Commissioning Action:
+                      Select Official {detailStage} Commissioning Action:
                     </label>
-                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
                       {/* Option 1: Approve-Pass */}
                       <button
                         type="button"
                         id="decision-approve-pass-btn"
                         onClick={() => setDecision('Approve–Pass')}
-                        className={`flex flex-col items-center justify-center rounded-xl border p-3 transition-all ${
+                        disabled={detailStage === 'Consultant' && !latestTwr}
+                        className={`flex flex-col items-center justify-center rounded-xl border p-3 transition-all disabled:opacity-45 disabled:cursor-not-allowed ${
                           decision === 'Approve–Pass'
                             ? 'border-emerald-500 bg-emerald-950/40 text-emerald-300 shadow-md'
                             : 'border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700'
@@ -634,7 +873,9 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
                       >
                         <CheckCircle2 className="h-5 w-5 mb-1" />
                         <span className="text-xs font-bold">Approve–Pass</span>
-                        <span className="text-[10px] text-slate-400 mt-0.5">Updates Progress</span>
+                        <span className="text-[10px] text-slate-400 mt-0.5">
+                          {detailStage === 'Internal' ? 'Unlock Consultant' : 'Close & Pass'}
+                        </span>
                       </button>
 
                       {/* Option 2: Approve-Fail */}
@@ -650,26 +891,10 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
                       >
                         <XCircle className="h-5 w-5 mb-1" />
                         <span className="text-xs font-bold">Approve–Fail</span>
-                        <span className="text-[10px] text-slate-400 mt-0.5">Discrepancy / Retest</span>
+                        <span className="text-[10px] text-slate-400 mt-0.5">Record Fail</span>
                       </button>
 
-                      {/* Option 3: Reschedule */}
-                      <button
-                        type="button"
-                        id="decision-reschedule-btn"
-                        onClick={() => setDecision('Reschedule')}
-                        className={`flex flex-col items-center justify-center rounded-xl border p-3 transition-all ${
-                          decision === 'Reschedule'
-                            ? 'border-amber-500 bg-amber-950/40 text-amber-300 shadow-md'
-                            : 'border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700'
-                        }`}
-                      >
-                        <Calendar className="h-5 w-5 mb-1" />
-                        <span className="text-xs font-bold">Reschedule</span>
-                        <span className="text-[10px] text-slate-400 mt-0.5">Set New Date</span>
-                      </button>
-
-                      {/* Option 4: Return for Correction */}
+                      {/* Option 3: Return for Correction */}
                       <button
                         type="button"
                         id="decision-return-correction-btn"
@@ -683,6 +908,38 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
                         <RotateCcw className="h-5 w-5 mb-1" />
                         <span className="text-xs font-bold">Return Correction</span>
                         <span className="text-[10px] text-slate-400 mt-0.5">Back to Tech</span>
+                      </button>
+
+                      {/* Option 4: Request Retest */}
+                      <button
+                        type="button"
+                        id="decision-request-retest-btn"
+                        onClick={() => setDecision('Request Retest')}
+                        className={`flex flex-col items-center justify-center rounded-xl border p-3 transition-all ${
+                          decision === 'Request Retest'
+                            ? 'border-orange-500 bg-orange-950/40 text-orange-300 shadow-md'
+                            : 'border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        <RefreshCw className="h-5 w-5 mb-1" />
+                        <span className="text-xs font-bold">Request Retest</span>
+                        <span className="text-[10px] text-slate-400 mt-0.5">Keep History</span>
+                      </button>
+
+                      {/* Option 5: Reschedule */}
+                      <button
+                        type="button"
+                        id="decision-reschedule-btn"
+                        onClick={() => setDecision('Reschedule')}
+                        className={`flex flex-col items-center justify-center rounded-xl border p-3 transition-all ${
+                          decision === 'Reschedule'
+                            ? 'border-amber-500 bg-amber-950/40 text-amber-300 shadow-md'
+                            : 'border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        <Calendar className="h-5 w-5 mb-1" />
+                        <span className="text-xs font-bold">Reschedule</span>
+                        <span className="text-[10px] text-slate-400 mt-0.5">Set New Date</span>
                       </button>
                     </div>
                   </div>
@@ -777,8 +1034,8 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
                     <button
                       type="submit"
                       id="submit-admin-decision-btn"
-                      disabled={submittingDecision}
-                      className="flex items-center space-x-2 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 px-6 py-2.5 text-xs font-bold text-white shadow-lg shadow-cyan-500/25 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 transition-all"
+                      disabled={submittingDecision || (decision === 'Approve–Pass' && detailStage === 'Consultant' && !latestTwr)}
+                      className="flex items-center space-x-2 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 px-6 py-2.5 text-xs font-bold text-white shadow-lg shadow-cyan-500/25 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 transition-all whitespace-nowrap shrink-0"
                     >
                       <FileCheck2 className="h-4 w-4" />
                       <span>{submittingDecision ? 'Processing Official Decision...' : `Confirm & Execute [${decision}]`}</span>
@@ -822,6 +1079,62 @@ export const ReviewApprovalsView: React.FC<ReviewApprovalsViewProps> = ({
                 <span>Type: {previewPhoto.type}</span>
                 <span>Uploaded: {previewPhoto.uploadedAt ? new Date(previewPhoto.uploadedAt).toLocaleString() : 'N/A'}</span>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TWR Preview Lightbox */}
+      {twrPreviewModal && (
+        <div
+          className="fixed inset-0 z-60 flex items-center justify-center bg-black/90 p-4 backdrop-blur-sm"
+          onClick={closeTwrPreview}
+        >
+          <div
+            className="flex h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3">
+              <div className="min-w-0">
+                <h4 className="text-sm font-bold text-white truncate">
+                  {twrPreviewModal.doc.originalFileName} (Rev {twrPreviewModal.doc.revisionNumber})
+                </h4>
+                <p className="text-[11px] font-mono text-slate-400 truncate">
+                  {twrPreviewModal.doc.logicalFolderPath}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadTwr(twrPreviewModal.doc)}
+                  className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={closeTwrPreview}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 bg-slate-950 p-2 overflow-auto flex items-center justify-center">
+              {twrPreviewModal.doc.fileType.startsWith('image/') ? (
+                <img
+                  src={twrPreviewModal.blobUrl}
+                  alt={twrPreviewModal.doc.originalFileName}
+                  className="max-h-full max-w-full object-contain"
+                />
+              ) : (
+                <iframe
+                  src={twrPreviewModal.blobUrl}
+                  title={twrPreviewModal.doc.originalFileName}
+                  className="h-full w-full rounded-lg bg-white"
+                />
+              )}
             </div>
           </div>
         </div>

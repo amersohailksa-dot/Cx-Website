@@ -8,6 +8,7 @@ import {
   FileCheck2,
   FileSpreadsheet,
   FolderKanban,
+  FolderOpen,
   History,
   LayoutDashboard,
   PlusCircle,
@@ -34,7 +35,7 @@ interface NavItem {
 
 export const Navigation: React.FC<NavigationProps> = ({ currentTab, setCurrentTab, pendingReviewCount = 0 }) => {
   const { user, selectedProjectId } = useAuth();
-  const { equipment, tasks } = useRealtime();
+  const { equipment, tasks, twrDocuments } = useRealtime();
 
   if (!user) return null;
 
@@ -46,6 +47,9 @@ export const Navigation: React.FC<NavigationProps> = ({ currentTab, setCurrentTa
   const equipmentCount = currentProjectEquipment.length;
   const eqLabel = equipmentCount > 0 ? `Equipment Dictionary (${equipmentCount})` : 'Equipment Dictionary';
   const effectiveReviewCount = pendingReviewCount || tasks.filter((t) => t.status === 'Submitted for Review').length;
+  const pendingTwrCount = (twrDocuments || []).filter(
+    (t) => t.isLatestRevision !== false && t.approvalStatus === 'Submitted for Consultant Review'
+  ).length;
 
   const adminTabs: NavItem[] = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -55,6 +59,7 @@ export const Navigation: React.FC<NavigationProps> = ({ currentTab, setCurrentTa
     { id: 'assign', label: 'Task Assignments', icon: PlusCircle },
     { id: 'cas', label: 'CAS Master Schedule', icon: FileSpreadsheet },
     { id: 'equipment', label: eqLabel, icon: Wrench },
+    { id: 'twr-repository', label: 'TWR Document Repository', icon: FolderOpen, badge: pendingTwrCount },
     { id: 'schedule', label: 'Schedule Calendar', icon: Calendar },
     { id: 'checklists', label: 'Checklists & Protocols', icon: CheckSquare },
     { id: 'reports', label: 'Reports & Export', icon: BarChart3 },

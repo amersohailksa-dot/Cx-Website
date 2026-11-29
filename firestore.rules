@@ -124,5 +124,29 @@ service cloud.firestore {
       allow get, create, update, delete: if isValidId(chunkId);
       allow list: if true;
     }
+
+    // Consultant Test TWR Documents metadata
+    match /twrDocuments/{twrId} {
+      allow get, create, update, delete: if isValidId(twrId);
+      allow list: if true;
+    }
+
+    // Cloud-persisted TWR document chunks
+    match /twrFileChunks/{chunkId} {
+      allow get, create, update, delete: if isValidId(chunkId);
+      allow list: if true;
+    }
+
+    // Stage-separated Internal & Consultant Test submission revisions
+    match /testSubmissions/{submissionId} {
+      allow get, create, update, delete: if isValidId(submissionId);
+      allow list: if true;
+    }
+
+    // Equipment chronological test & TWR audit history
+    match /equipmentHistory/{historyId} {
+      allow get, create, update, delete: if isValidId(historyId);
+      allow list: if true;
+    }
   }
 }

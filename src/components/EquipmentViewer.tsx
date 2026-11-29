@@ -7,9 +7,12 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
+  Download,
   ExternalLink,
   Eye,
+  FileText,
   Filter,
+  History,
   Layers,
   MapPin,
   Plus,
@@ -24,18 +27,37 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
-import { CASActivity, Discipline, EquipmentItem, TaskAssignment } from '../types';
+import {
+  CASActivity,
+  ConsultantTestStatus,
+  Discipline,
+  EquipmentHistoryEntry,
+  EquipmentItem,
+  InternalTestStatus,
+  OverallEquipmentStatus,
+  TWRDocument,
+  TaskAssignment,
+  TestStage,
+  TestSubmissionRevision,
+} from '../types';
 
 interface EquipmentViewerProps {
-  onAssignEquipment?: (equipmentId: string) => void;
+  initialEquipmentId?: string | null;
+  onClearInitialEquipment?: () => void;
+  onAssignEquipment?: (equipmentId: string, testStage?: TestStage) => void;
 }
 
-export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipment }) => {
+export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({
+  initialEquipmentId,
+  onClearInitialEquipment,
+  onAssignEquipment,
+}) => {
   const { selectedProjectId, projects, triggerRefresh } = useAuth();
   const {
     equipment: liveEquipment,
     tasks: liveTasks,
     casActivities: liveCAS,
+    twrDocuments: liveTwrs,
     realtimeConnected,
     lastSyncTime,
   } = useRealtime();
@@ -59,8 +81,13 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
     equipment: EquipmentItem;
     cas: CASActivity[];
     assignments: TaskAssignment[];
+    twrDocuments?: TWRDocument[];
+    testSubmissions?: TestSubmissionRevision[];
+    history?: EquipmentHistoryEntry[];
   } | null>(null);
   const [loadingDrawer, setLoadingDrawer] = useState(false);
+  const [twrPreviewModal, setTwrPreviewModal] = useState<{ doc: TWRDocument; blobUrl: string } | null>(null);
+  const [loadingPreviewId, setLoadingPreviewId] = useState<string | null>(null);
 
   const activeProject = projects.find((p) => p.id === selectedProjectId) || {
     id: selectedProjectId || '',
@@ -226,6 +253,81 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
         currentStatus = 'Planned';
       }
 
+      // Compute live two-stage Internal & Consultant Test statuses from live tasks
+      const internalTasks = eqTasks.filter((t) => (t.testStage || 'Internal') === 'Internal');
+      const consultantTasks = eqTasks.filter((t) => t.testStage === 'Consultant');
+
+      let internalTestStatus: InternalTestStatus = eq.internalTestStatus || 'Not Started';
+      if (internalTasks.some((t) => t.status === 'Completed–Pass')) {
+        internalTestStatus = 'Internal Test — Passed';
+      } else if (internalTasks.some((t) => t.status === 'Submitted for Review')) {
+        internalTestStatus = 'Submitted for Internal Review';
+      } else if (internalTasks.some((t) => t.status === 'In Progress' || t.status === 'Retest In Progress')) {
+        internalTestStatus = 'In Progress';
+      } else if (internalTasks.some((t) => t.status === 'Returned for Correction')) {
+        internalTestStatus = 'Returned for Correction';
+      } else if (internalTasks.some((t) => t.status === 'Retest Required')) {
+        internalTestStatus = 'Retest Required';
+      } else if (internalTasks.some((t) => t.status === 'Failed')) {
+        internalTestStatus = 'Internal Test — Failed';
+      } else if (internalTasks.some((t) => t.status === 'Assigned' || t.status === 'Accepted')) {
+        internalTestStatus = 'Assigned';
+      } else if (internalTasks.length === 0 && !eq.internalTestStatus) {
+        internalTestStatus = 'Not Started';
+      }
+
+      let consultantTestStatus: ConsultantTestStatus = eq.consultantTestStatus || 'Not Ready';
+      if (internalTestStatus !== 'Internal Test — Passed') {
+        consultantTestStatus = 'Not Ready';
+      } else if (consultantTasks.some((t) => t.status === 'Completed–Pass')) {
+        consultantTestStatus = 'Consultant Test — Passed';
+      } else if (consultantTasks.some((t) => t.status === 'Submitted for Review')) {
+        consultantTestStatus = 'Submitted for Consultant Review';
+      } else if (consultantTasks.some((t) => t.status === 'In Progress' || t.status === 'Retest In Progress')) {
+        consultantTestStatus = 'In Progress';
+      } else if (consultantTasks.some((t) => t.status === 'Returned for Correction')) {
+        consultantTestStatus = 'Returned for Correction';
+      } else if (consultantTasks.some((t) => t.status === 'Retest Required')) {
+        consultantTestStatus = 'Retest Required';
+      } else if (consultantTasks.some((t) => t.status === 'Failed')) {
+        consultantTestStatus = 'Consultant Test — Failed';
+      } else if (consultantTasks.some((t) => t.status === 'Assigned' || t.status === 'Accepted')) {
+        consultantTestStatus = 'Assigned';
+      } else {
+        consultantTestStatus = 'Ready for Inspection — Consultant';
+      }
+
+      let overallCommissioningStatus: OverallEquipmentStatus = eq.overallCommissioningStatus || 'Planned';
+      if (internalTestStatus === 'Internal Test — Passed' && consultantTestStatus === 'Consultant Test — Passed') {
+        overallCommissioningStatus = 'Fully Passed & Closed';
+        currentStatus = 'Passed';
+      } else if (
+        internalTestStatus === 'Internal Test — Failed' ||
+        consultantTestStatus === 'Consultant Test — Failed'
+      ) {
+        overallCommissioningStatus = 'Failed';
+      } else if (
+        consultantTasks.length > 0 &&
+        ['Assigned', 'In Progress', 'Submitted for Consultant Review', 'Returned for Correction', 'Retest Required'].includes(
+          consultantTestStatus
+        )
+      ) {
+        overallCommissioningStatus = 'Consultant Testing';
+      } else if (consultantTestStatus === 'Ready for Inspection — Consultant') {
+        overallCommissioningStatus = 'Ready for Inspection — Consultant';
+      } else if (internalTasks.length > 0 || internalTestStatus !== 'Not Started') {
+        overallCommissioningStatus = 'Internal Testing';
+      } else {
+        overallCommissioningStatus = 'Planned';
+      }
+
+      const eqTwrs = (liveTwrs || []).filter(
+        (tw) =>
+          (!eq.projectId || !tw.projectId || tw.projectId === eq.projectId) &&
+          (tw.equipmentId === eq.id || (tw.equipmentTag || '').trim().toUpperCase() === eqTag)
+      );
+      const latestTwr = eqTwrs.find((tw) => tw.isLatestRevision) || eqTwrs[0];
+
       return {
         ...eq,
         atpPhases: phases,
@@ -234,9 +336,15 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
         totalPhases,
         progressPercent,
         status: currentStatus,
+        internalTestStatus,
+        consultantTestStatus,
+        overallCommissioningStatus,
+        latestTwrDocumentId: latestTwr?.id || eq.latestTwrDocumentId,
+        latestTwrFileName: latestTwr?.originalFileName || eq.latestTwrFileName,
+        latestTwrRevision: latestTwr?.revisionNumber || eq.latestTwrRevision,
       };
     });
-  }, [liveEquipment, equipmentList, liveTasks, liveCAS, selectedProjectId]);
+  }, [liveEquipment, equipmentList, liveTasks, liveCAS, liveTwrs, selectedProjectId]);
 
   // High-Level Real-Time Progress Metrics
   const metrics = useMemo(() => {
@@ -304,7 +412,7 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
       setLoadingDrawer(true);
       const res = await api.getEquipmentDetails(eqId);
 
-      // Enforce the latest live enriched progress onto the drawer item
+      // Enforce the latest live enriched progress & two-stage status onto the drawer item
       const liveItem = enrichedEquipment.find((e) => e.id === eqId);
       if (liveItem && res) {
         res.equipment = {
@@ -314,6 +422,9 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
           totalPhases: liveItem.totalPhases,
           status: liveItem.status,
           atpStatusMap: liveItem.atpStatusMap,
+          internalTestStatus: liveItem.internalTestStatus,
+          consultantTestStatus: liveItem.consultantTestStatus,
+          overallCommissioningStatus: liveItem.overallCommissioningStatus,
         };
       }
       setSelectedDetails(res);
@@ -322,6 +433,49 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
     } finally {
       setLoadingDrawer(false);
     }
+  };
+
+  useEffect(() => {
+    if (initialEquipmentId) {
+      openDrawer(initialEquipmentId);
+      onClearInitialEquipment?.();
+    }
+  }, [initialEquipmentId]);
+
+  const handleOpenTwrPreview = async (twr: TWRDocument) => {
+    try {
+      setLoadingPreviewId(twr.id);
+      const blob = await api.fetchTWRBlob(twr.id, 'preview');
+      const blobUrl = URL.createObjectURL(blob);
+      setTwrPreviewModal({ doc: twr, blobUrl });
+    } catch (err) {
+      console.error('Failed to preview TWR:', err);
+    } finally {
+      setLoadingPreviewId(null);
+    }
+  };
+
+  const handleDownloadTwr = async (twr: TWRDocument) => {
+    try {
+      const blob = await api.fetchTWRBlob(twr.id, 'download');
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = twr.originalFileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+    } catch (err) {
+      console.error('Failed to download TWR:', err);
+    }
+  };
+
+  const closeTwrPreview = () => {
+    if (twrPreviewModal?.blobUrl) {
+      URL.revokeObjectURL(twrPreviewModal.blobUrl);
+    }
+    setTwrPreviewModal(null);
   };
 
   const closeDrawer = () => {
@@ -664,6 +818,7 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                   <th className="px-4 py-3 font-semibold">System</th>
                   <th className="px-4 py-3 font-semibold">Location</th>
                   <th className="px-4 py-3 font-semibold text-center">Real-Time Progress %</th>
+                  <th className="px-4 py-3 font-semibold">Internal / Consultant Stages</th>
                   <th className="px-4 py-3 font-semibold">Overall Status</th>
                   <th className="px-4 py-3 font-semibold">ATP Protocol Progression</th>
                   <th className="px-4 py-3 font-semibold text-right">Actions</th>
@@ -748,12 +903,57 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                         </div>
                       </td>
 
+                      {/* Two-Stage Internal / Consultant Status */}
+                      <td className="px-4 py-3">
+                        <div className="space-y-1 text-[11px]">
+                          <div>
+                            <span className="text-slate-400">Internal: </span>
+                            <span
+                              className={`font-semibold ${
+                                eq.internalTestStatus === 'Internal Test — Passed'
+                                  ? 'text-emerald-400'
+                                  : eq.internalTestStatus === 'Internal Test — Failed'
+                                  ? 'text-rose-400'
+                                  : eq.internalTestStatus === 'Submitted for Internal Review'
+                                  ? 'text-amber-300'
+                                  : 'text-slate-300'
+                              }`}
+                            >
+                              {eq.internalTestStatus || 'Not Started'}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-slate-400">Consultant: </span>
+                            <span
+                              className={`font-semibold ${
+                                eq.consultantTestStatus === 'Consultant Test — Passed'
+                                  ? 'text-emerald-400'
+                                  : eq.consultantTestStatus === 'Ready for Inspection — Consultant'
+                                  ? 'text-indigo-300'
+                                  : eq.consultantTestStatus === 'Submitted for Consultant Review'
+                                  ? 'text-amber-300'
+                                  : 'text-slate-400'
+                              }`}
+                            >
+                              {eq.consultantTestStatus || 'Not Ready'}
+                            </span>
+                          </div>
+                          {eq.latestTwrFileName && (
+                            <div className="font-mono text-[10px] text-indigo-300 truncate max-w-[180px]">
+                              TWR: {eq.latestTwrFileName} (Rev {eq.latestTwrRevision || 1})
+                            </div>
+                          )}
+                        </div>
+                      </td>
+
                       {/* Overall Status */}
                       <td className="px-4 py-3">
                         <span
-                          className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider font-mono border ${
-                            eq.status === 'Passed' || progress === 100
+                          className={`inline-flex items-center rounded px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider font-mono border ${
+                            eq.overallCommissioningStatus === 'Fully Passed & Closed' || eq.status === 'Passed'
                               ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/50'
+                              : eq.overallCommissioningStatus === 'Ready for Inspection — Consultant'
+                              ? 'bg-indigo-950/80 text-indigo-300 border-indigo-500/50'
                               : eq.status === 'Failed'
                               ? 'bg-rose-950/80 text-rose-300 border-rose-500/50'
                               : eq.status === 'Testing'
@@ -763,7 +963,7 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                               : 'bg-slate-800 text-slate-400 border-slate-700'
                           }`}
                         >
-                          {eq.status || 'Planned'}
+                          {eq.overallCommissioningStatus || eq.status || 'Planned'}
                         </span>
                       </td>
 
@@ -969,6 +1169,92 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                     </div>
                   </div>
 
+                  {/* Two-Stage Internal vs Consultant Testing Status */}
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                      <span className="font-mono text-xs font-bold uppercase text-white">
+                        Two-Stage Approval Status
+                      </span>
+                      <span className="font-mono text-[11px] font-bold text-cyan-300">
+                        {selectedDetails.equipment.overallCommissioningStatus || 'Planned'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                        <div className="text-[11px] text-slate-400">Stage 1 · Internal Test</div>
+                        <div className="mt-1 font-semibold text-white">
+                          {selectedDetails.equipment.internalTestStatus || 'Not Started'}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                        <div className="text-[11px] text-slate-400">Stage 2 · Consultant Test</div>
+                        <div className="mt-1 font-semibold text-indigo-300">
+                          {selectedDetails.equipment.consultantTestStatus || 'Not Ready'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {onAssignEquipment &&
+                      selectedDetails.equipment.internalTestStatus === 'Internal Test — Passed' &&
+                      selectedDetails.equipment.consultantTestStatus === 'Ready for Inspection — Consultant' && (
+                        <button
+                          type="button"
+                          onClick={() => onAssignEquipment(selectedDetails.equipment.id, 'Consultant')}
+                          className="w-full rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-500 transition-colors"
+                        >
+                          Assign Stage 2: Consultant Test
+                        </button>
+                      )}
+                  </div>
+
+                  {/* TWR — Consultant Test Revisions */}
+                  {selectedDetails.twrDocuments && selectedDetails.twrDocuments.length > 0 && (
+                    <div className="rounded-xl border border-indigo-500/30 bg-indigo-950/15 p-4 space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between border-b border-indigo-500/20 pb-2">
+                        <span className="font-mono text-xs font-bold uppercase text-indigo-300 flex items-center gap-1.5">
+                          <FileText className="h-4 w-4" />
+                          <span>TWR — Consultant Test Revisions ({selectedDetails.twrDocuments.length})</span>
+                        </span>
+                      </div>
+                      <div className="space-y-2">
+                        {selectedDetails.twrDocuments.map((twr) => (
+                          <div
+                            key={twr.id}
+                            className="flex flex-col gap-2 rounded-lg border border-slate-800 bg-slate-950/80 p-3 sm:flex-row sm:items-center sm:justify-between"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-mono font-bold text-white truncate">
+                                Rev {twr.revisionNumber}: {twr.originalFileName}
+                              </div>
+                              <div className="text-[11px] text-slate-400">
+                                {twr.approvalStatus} · By {twr.uploadedByName} · {new Date(twr.uploadedAt).toLocaleString()}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenTwrPreview(twr)}
+                                disabled={loadingPreviewId === twr.id}
+                                className="flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-slate-800"
+                              >
+                                <Eye className="h-3 w-3 text-indigo-400" />
+                                <span>{loadingPreviewId === twr.id ? '...' : 'Preview'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDownloadTwr(twr)}
+                                className="flex items-center gap-1 rounded bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500"
+                              >
+                                <Download className="h-3 w-3" />
+                                <span>Download</span>
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {/* ATP Lifecycle Progression */}
                   <div>
                     <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono mb-3">
@@ -1134,6 +1420,48 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
                       </div>
                     )}
                   </div>
+
+                  {/* Equipment History & Audit Trail */}
+                  <div>
+                    <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono mb-3 flex items-center gap-1.5">
+                      <History className="h-4 w-4 text-cyan-400" />
+                      <span>Equipment History &amp; Audit Trail ({selectedDetails.history?.length || 0})</span>
+                    </h4>
+                    {!selectedDetails.history || selectedDetails.history.length === 0 ? (
+                      <p className="text-xs text-slate-500 italic bg-slate-950/40 p-3 rounded-xl border border-slate-800">
+                        No stage transition or approval events logged for this equipment yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {selectedDetails.history.map((entry) => (
+                          <div
+                            key={entry.id}
+                            className="rounded-xl border border-slate-800 bg-slate-950/50 p-3 text-xs space-y-1"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-white">
+                                {entry.action}
+                                {entry.testStage ? ` (${entry.testStage})` : ''}
+                              </span>
+                              <span className="font-mono tabular-nums text-[10px] text-slate-400">
+                                {new Date(entry.timestamp).toLocaleString()}
+                              </span>
+                            </div>
+                            {(entry.previousStatus || entry.newStatus) && (
+                              <div className="text-[11px] font-mono text-cyan-300">
+                                {entry.previousStatus || '—'} → {entry.newStatus || '—'}
+                              </div>
+                            )}
+                            <div className="text-[11px] text-slate-400">
+                              By {entry.performedByName} ({entry.performedByRole})
+                              {entry.twrFileName ? ` · TWR: ${entry.twrFileName} (Rev ${entry.twrRevisionNumber || 1})` : ''}
+                            </div>
+                            {entry.remarks && <p className="text-[11px] text-slate-300">{entry.remarks}</p>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </>
               ) : null}
             </div>
@@ -1146,6 +1474,62 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({ onAssignEquipm
               >
                 Close Drawer
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Authenticated TWR Preview Lightbox */}
+      {twrPreviewModal && (
+        <div
+          className="fixed inset-0 z-60 flex items-center justify-center bg-black/90 p-4 backdrop-blur-sm"
+          onClick={closeTwrPreview}
+        >
+          <div
+            className="flex h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3">
+              <div className="min-w-0">
+                <h4 className="text-sm font-bold text-white truncate">
+                  {twrPreviewModal.doc.originalFileName} (Rev {twrPreviewModal.doc.revisionNumber})
+                </h4>
+                <p className="text-[11px] font-mono text-slate-400 truncate">
+                  {twrPreviewModal.doc.logicalFolderPath}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadTwr(twrPreviewModal.doc)}
+                  className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={closeTwrPreview}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 bg-slate-950 p-2 overflow-auto flex items-center justify-center">
+              {twrPreviewModal.doc.fileType.startsWith('image/') ? (
+                <img
+                  src={twrPreviewModal.blobUrl}
+                  alt={twrPreviewModal.doc.originalFileName}
+                  className="max-h-full max-w-full object-contain"
+                />
+              ) : (
+                <iframe
+                  src={twrPreviewModal.blobUrl}
+                  title={twrPreviewModal.doc.originalFileName}
+                  className="h-full w-full rounded-lg bg-white"
+                />
+              )}
             </div>
           </div>
         </div>

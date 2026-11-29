@@ -12,12 +12,15 @@ import {
   Checklist,
   DashboardMetrics,
   DisciplineType,
+  EquipmentHistoryEntry,
   EquipmentItem,
   NotificationItem,
   Project,
   SystemSettings,
+  TWRDocument,
   TaskAssignment,
   TestExecution,
+  TestSubmissionRevision,
   User,
 } from '../types';
 import { api } from '../services/api';
@@ -35,6 +38,9 @@ interface RealtimeContextType {
   executions: TestExecution[];
   approvals: AdminApproval[];
   checklists: Checklist[];
+  twrDocuments: TWRDocument[];
+  testSubmissions: TestSubmissionRevision[];
+  equipmentHistory: EquipmentHistoryEntry[];
   totalCASCount: number;
 
   // Connection & Activity
@@ -61,6 +67,9 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [executions, setExecutions] = useState<TestExecution[]>([]);
   const [approvals, setApprovals] = useState<AdminApproval[]>([]);
   const [checklists, setChecklists] = useState<Checklist[]>([]);
+  const [twrDocuments, setTwrDocuments] = useState<TWRDocument[]>([]);
+  const [testSubmissions, setTestSubmissions] = useState<TestSubmissionRevision[]>([]);
+  const [equipmentHistory, setEquipmentHistory] = useState<EquipmentHistoryEntry[]>([]);
   const [totalCASCount, setTotalCASCount] = useState<number>(0);
 
   const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
@@ -148,6 +157,102 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       };
     });
 
+    const filteredEquipment =
+      selectedProjectId && selectedProjectId !== 'All'
+        ? equipment.filter((e) => e.projectId === selectedProjectId)
+        : equipment;
+
+    const filteredTwrs =
+      selectedProjectId && selectedProjectId !== 'All'
+        ? twrDocuments.filter((t) => t.projectId === selectedProjectId && t.isLatestRevision !== false)
+        : twrDocuments.filter((t) => t.isLatestRevision !== false);
+
+    // Derive authoritative per-equipment status live from tasks if equipment doc doesn't yet reflect latest task update
+    const isPassStatus = (s: string) =>
+      ['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed', 'Completed'].includes(s);
+
+    let internalAssigned = 0;
+    let internalInProgress = 0;
+    let internalPendingReview = 0;
+    let internalPassed = 0;
+    let internalFailed = 0;
+    let internalReturnedOrRetest = 0;
+    let readyForConsultantInspection = 0;
+    let consultantAssigned = 0;
+    let consultantInProgress = 0;
+    let consultantPendingReview = 0;
+    let consultantPassed = 0;
+    let consultantFailed = 0;
+    let consultantReturnedOrRetest = 0;
+    let fullyPassedAndClosed = 0;
+
+    for (const eq of filteredEquipment) {
+      const eqTagUpper = (eq.tag || '').trim().toUpperCase();
+      const eqAsgs = filteredTasks.filter(
+        (a) =>
+          a.status !== 'Cancelled' &&
+          (a.equipmentId === eq.id || (a.equipmentTag || '').trim().toUpperCase() === eqTagUpper)
+      );
+      const intAsgs = eqAsgs.filter((a) => (a.testStage || 'Internal') === 'Internal');
+      const conAsgs = eqAsgs.filter((a) => a.testStage === 'Consultant');
+
+      const activeInt = intAsgs.filter((a) => a.active !== false);
+      let intStatus = eq.internalTestStatus || 'Not Started';
+      if (intAsgs.length > 0) {
+        if (activeInt.some((a) => a.status === 'Submitted for Review')) intStatus = 'Submitted for Internal Review';
+        else if (activeInt.some((a) => a.status === 'Returned for Correction')) intStatus = 'Returned for Correction';
+        else if (activeInt.some((a) => a.status === 'Retest In Progress')) intStatus = 'Retest Required';
+        else if (activeInt.some((a) => a.status === 'In Progress')) intStatus = 'In Progress';
+        else if (activeInt.some((a) => a.status === 'Assigned' || a.status === 'Accepted' || a.status === 'Rescheduled')) intStatus = 'Assigned';
+        else if (intAsgs.some((a) => isPassStatus(a.status))) intStatus = 'Internal Test — Passed';
+        else if (intAsgs.some((a) => a.status === 'Retest Required')) intStatus = 'Retest Required';
+        else if (intAsgs.some((a) => a.status === 'Failed')) intStatus = 'Internal Test — Failed';
+      }
+
+      const activeCon = conAsgs.filter((a) => a.active !== false);
+      let conStatus = eq.consultantTestStatus || 'Not Ready';
+      if (intStatus === 'Internal Test — Passed') {
+        if (conAsgs.length === 0) {
+          conStatus = 'Ready for Inspection — Consultant';
+        } else if (activeCon.some((a) => a.status === 'Submitted for Review')) conStatus = 'Submitted for Consultant Review';
+        else if (activeCon.some((a) => a.status === 'Returned for Correction')) conStatus = 'Returned for Correction';
+        else if (activeCon.some((a) => a.status === 'Retest In Progress')) conStatus = 'Retest Required';
+        else if (activeCon.some((a) => a.status === 'In Progress')) conStatus = 'In Progress';
+        else if (activeCon.some((a) => a.status === 'Assigned' || a.status === 'Accepted' || a.status === 'Rescheduled')) conStatus = 'Assigned';
+        else if (conAsgs.some((a) => isPassStatus(a.status))) conStatus = 'Consultant Test — Passed';
+        else if (conAsgs.some((a) => a.status === 'Retest Required')) conStatus = 'Retest Required';
+        else if (conAsgs.some((a) => a.status === 'Failed')) conStatus = 'Consultant Test — Failed';
+      } else {
+        conStatus = 'Not Ready';
+      }
+
+      if (intStatus === 'Assigned') internalAssigned++;
+      else if (intStatus === 'In Progress') internalInProgress++;
+      else if (intStatus === 'Submitted for Internal Review') internalPendingReview++;
+      else if (intStatus === 'Internal Test — Passed') internalPassed++;
+      else if (intStatus === 'Internal Test — Failed') internalFailed++;
+      else if (intStatus === 'Returned for Correction' || intStatus === 'Retest Required') internalReturnedOrRetest++;
+
+      if (conStatus === 'Ready for Inspection — Consultant') readyForConsultantInspection++;
+      else if (conStatus === 'Assigned') consultantAssigned++;
+      else if (conStatus === 'In Progress') consultantInProgress++;
+      else if (conStatus === 'Submitted for Consultant Review') consultantPendingReview++;
+      else if (conStatus === 'Consultant Test — Passed') consultantPassed++;
+      else if (conStatus === 'Consultant Test — Failed') consultantFailed++;
+      else if (conStatus === 'Returned for Correction' || conStatus === 'Retest Required') consultantReturnedOrRetest++;
+
+      if (intStatus === 'Internal Test — Passed' && conStatus === 'Consultant Test — Passed') {
+        fullyPassedAndClosed++;
+      }
+    }
+
+    const twrUploadedPendingApproval = filteredTwrs.filter(
+      (t) =>
+        t.approvalStatus === 'Uploaded — Pending Submission' ||
+        t.approvalStatus === 'Submitted for Consultant Review'
+    ).length;
+    const twrApprovedCount = filteredTwrs.filter((t) => t.approvalStatus === 'Consultant Test — Passed').length;
+
     return {
       totalProjects,
       totalPlannedActivities,
@@ -164,40 +269,153 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       todayTests,
       overallCompletionPercentage,
       disciplineBreakdown,
+      workflowBreakdown: {
+        totalEquipment: filteredEquipment.length,
+        internalAssigned,
+        internalInProgress,
+        internalPendingReview,
+        internalPassed,
+        internalFailed,
+        internalReturnedOrRetest,
+        readyForConsultantInspection,
+        consultantAssigned,
+        consultantInProgress,
+        consultantPendingReview,
+        consultantPassed,
+        consultantFailed,
+        consultantReturnedOrRetest,
+        twrUploadedPendingApproval,
+        twrApprovedCount,
+        fullyPassedAndClosed,
+      },
     };
-  }, [tasks, projects, selectedProjectId, casActivities]);
+  }, [tasks, projects, selectedProjectId, casActivities, equipment, twrDocuments]);
 
-  // Set up real-time listeners only when user is authenticated
+  // Authoritative HTTP + SSE + Firestore change-trigger synchronization
+  const refreshInFlightRef = React.useRef<boolean>(false);
+  const refreshQueuedRef = React.useRef<boolean>(false);
+  const refreshTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const refreshAll = async () => {
+    if (!user) return;
+    if (refreshInFlightRef.current) {
+      refreshQueuedRef.current = true;
+      return;
+    }
+    refreshInFlightRef.current = true;
+    try {
+      const [p, u, a, eq, casRes, chkList, twrs, subs, execs, apprs, notifs, sysSet] = await Promise.all([
+        api.getProjects().catch(() => null),
+        api.getUsers().catch(() => null),
+        api.getAssignments({ projectId: 'All' }).catch(() => null),
+        api.getEquipment().catch(() => null),
+        api.getCASActivities({ projectId: 'All', limit: 25000 }).catch(() => null),
+        api.getChecklists().catch(() => null),
+        api.getTWRDocuments().catch(() => null),
+        api.getTestSubmissions().catch(() => null),
+        api.getExecutions().catch(() => null),
+        api.getApprovals().catch(() => null),
+        api.getNotifications().catch(() => null),
+        api.getSystemSettings().catch(() => null),
+      ]);
+
+      if (Array.isArray(p)) setProjects(p);
+      if (Array.isArray(u)) setTeamMembers(u);
+      if (Array.isArray(a)) {
+        const sortedTasks = [...a].sort((x, y) => (y.createdAt || '').localeCompare(x.createdAt || ''));
+        setTasks(sortedTasks);
+      }
+      if (Array.isArray(eq)) {
+        const eqMap = new Map<string, EquipmentItem>();
+        eq.forEach((item: EquipmentItem) => {
+          const key = `${item.projectId || ''}__${(item.tag || '').trim().toUpperCase()}`;
+          if (!eqMap.has(key)) eqMap.set(key, item);
+        });
+        setEquipment(Array.from(eqMap.values()));
+      }
+      if (casRes && Array.isArray(casRes.items)) {
+        setCasActivities(casRes.items);
+        setTotalCASCount(casRes.total ?? casRes.items.length);
+      }
+      if (Array.isArray(chkList)) setChecklists(chkList);
+      if (Array.isArray(twrs)) {
+        setTwrDocuments([...twrs].sort((x, y) => (y.uploadedAt || '').localeCompare(x.uploadedAt || '')));
+      }
+      if (Array.isArray(subs)) {
+        setTestSubmissions([...subs].sort((x, y) => (y.submittedAt || '').localeCompare(x.submittedAt || '')));
+      }
+      if (Array.isArray(execs)) setExecutions(execs);
+      if (Array.isArray(apprs)) setApprovals(apprs);
+      if (Array.isArray(notifs)) {
+        setNotifications([...notifs].sort((x, y) => (y.createdAt || '').localeCompare(x.createdAt || '')));
+      }
+      if (sysSet) setSystemSettings(sysSet);
+
+      setRealtimeConnected(true);
+      setLastSyncTime(new Date());
+      setLoadingRealtime(false);
+    } catch (err) {
+      console.error('Refresh all error:', err);
+    } finally {
+      refreshInFlightRef.current = false;
+      if (refreshQueuedRef.current) {
+        refreshQueuedRef.current = false;
+        refreshAll();
+      }
+    }
+  };
+
+  const scheduleRefreshAll = () => {
+    if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    refreshTimerRef.current = setTimeout(() => {
+      refreshAll();
+    }, 120);
+  };
+
+  // Set up real-time synchronization only when user is authenticated
   useEffect(() => {
     if (!user) {
       setRealtimeConnected(false);
+      setTasks([]);
+      setProjects([]);
+      setTeamMembers([]);
+      setNotifications([]);
+      setCasActivities([]);
+      setEquipment([]);
+      setExecutions([]);
+      setApprovals([]);
+      setChecklists([]);
+      setTwrDocuments([]);
+      setTestSubmissions([]);
+      setEquipmentHistory([]);
+      setTotalCASCount(0);
+      setLoadingRealtime(false);
       return;
     }
 
+    setLoadingRealtime(true);
+    // Hydrate immediately from authoritative backend API
+    refreshAll();
+
     const unsubs: (() => void)[] = [];
 
+    // Lightweight Firestore change-trigger listeners (skip initial snapshot so stale Firestore
+    // records can never overwrite authoritative backend state or resurrect deleted tasks)
     try {
-      // 1. Live Task Assignments (Tasks)
-      const assignmentsPath = 'assignments';
+      let initialAsgSnapshot = true;
       const unsubAssignments = onSnapshot(
-        collection(db, assignmentsPath),
-        (snapshot) => {
-          const list: TaskAssignment[] = [];
-          snapshot.forEach((d) => {
-            const data = d.data() as TaskAssignment;
-            if (data.id) list.push(data);
-          });
-          // Sort with newest on top
-          list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-          setTasks(list);
-          setRealtimeConnected(true);
-          setLastSyncTime(new Date());
-          broadcastRefresh();
+        collection(db, 'assignments'),
+        () => {
+          if (initialAsgSnapshot) {
+            initialAsgSnapshot = false;
+            return;
+          }
+          scheduleRefreshAll();
         },
         (error) => {
           console.warn('[Firestore Realtime] assignments listener notice:', error.message);
           try {
-            handleFirestoreError(error, OperationType.GET, assignmentsPath);
+            handleFirestoreError(error, OperationType.GET, 'assignments');
           } catch {
             // caught
           }
@@ -205,326 +423,57 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       );
       unsubs.push(unsubAssignments);
 
-      // 2. Live Projects
-      const projectsPath = 'projects';
-      const unsubProjects = onSnapshot(
-        collection(db, projectsPath),
-        (snapshot) => {
-          const list: Project[] = [];
-          snapshot.forEach((d) => {
-            const data = d.data() as Project;
-            if (data.id) list.push(data);
-          });
-          setProjects(list);
-          setLastSyncTime(new Date());
-          broadcastRefresh();
-        },
-        (error) => {
-          console.warn('[Firestore Realtime] projects listener notice:', error.message);
-          try {
-            handleFirestoreError(error, OperationType.GET, projectsPath);
-          } catch {
-            // caught
-          }
-        }
-      );
-      unsubs.push(unsubProjects);
-
-      // 3. Live Team Members (Users)
-      const usersPath = 'users';
-      const unsubUsers = onSnapshot(
-        collection(db, usersPath),
-        (snapshot) => {
-          const list: User[] = [];
-          snapshot.forEach((d) => {
-            const data = d.data() as User;
-            if (data.id) list.push(data);
-          });
-          setTeamMembers(list);
-          setLastSyncTime(new Date());
-          broadcastRefresh();
-        },
-        (error) => {
-          console.warn('[Firestore Realtime] users listener notice:', error.message);
-          try {
-            handleFirestoreError(error, OperationType.GET, usersPath);
-          } catch {
-            // caught
-          }
-        }
-      );
-      unsubs.push(unsubUsers);
-
-      // 4. Live Notifications
-      const notifsPath = 'notifications';
-      const unsubNotifs = onSnapshot(
-        collection(db, notifsPath),
-        (snapshot) => {
-          const list: NotificationItem[] = [];
-          snapshot.forEach((d) => {
-            const data = d.data() as NotificationItem;
-            // Only include notifications for current user or admin
-            if (data.userId === user.id || (user.role === 'admin' && data.type?.includes('admin'))) {
-              list.push(data);
-            }
-          });
-          list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-          setNotifications(list);
-          setLastSyncTime(new Date());
-        },
-        (error) => {
-          console.warn('[Firestore Realtime] notifications listener notice:', error.message);
-          try {
-            handleFirestoreError(error, OperationType.GET, notifsPath);
-          } catch {
-            // caught
-          }
-        }
-      );
-      unsubs.push(unsubNotifs);
-
-      // 5. Live System Settings
-      const sysSettingsPath = 'systemSettings';
+      let initialSysSnapshot = true;
       const unsubSys = onSnapshot(
-        doc(db, sysSettingsPath, 'global'),
-        (snapshot) => {
-          if (snapshot.exists()) {
-            setSystemSettings(snapshot.data() as SystemSettings);
-            setLastSyncTime(new Date());
+        doc(db, 'systemSettings', 'global'),
+        () => {
+          if (initialSysSnapshot) {
+            initialSysSnapshot = false;
+            return;
           }
+          scheduleRefreshAll();
         },
         (error) => {
           console.warn('[Firestore Realtime] systemSettings listener notice:', error.message);
-          try {
-            handleFirestoreError(error, OperationType.GET, sysSettingsPath);
-          } catch {
-            // caught
-          }
         }
       );
       unsubs.push(unsubSys);
-
-      // 6. Live CAS Activities (Chunked / Individual docs)
-      const casPath = 'casActivities';
-      const unsubCAS = onSnapshot(
-        collection(db, casPath),
-        (snapshot) => {
-          const casMap = new Map<string, CASActivity>();
-          // 1. Chunks first
-          snapshot.forEach((d) => {
-            const data = d.data();
-            if (Array.isArray(data.items)) {
-              for (const it of data.items) {
-                if (it && it.id) {
-                  casMap.set(it.id, it as CASActivity);
-                }
-              }
-            }
-          });
-          // 2. Individual documents override chunks
-          snapshot.forEach((d) => {
-            const data = d.data();
-            if (!Array.isArray(data.items) && (data.id || d.id)) {
-              const id = data.id || d.id;
-              const incoming = { ...data, id } as CASActivity;
-              casMap.set(id, incoming);
-              // Also sync matching chunk entry if it had a different id format
-              if (incoming.equipmentTag && incoming.atpCode) {
-                const normTag = incoming.equipmentTag.trim().toUpperCase();
-                for (const [key, existing] of casMap.entries()) {
-                  if (
-                    key !== id &&
-                    (existing.equipmentTag || '').trim().toUpperCase() === normTag &&
-                    existing.atpCode === incoming.atpCode &&
-                    (!incoming.projectId || !existing.projectId || incoming.projectId === existing.projectId)
-                  ) {
-                    casMap.set(key, { ...existing, status: incoming.status, activeAssignmentId: incoming.activeAssignmentId });
-                  }
-                }
-              }
-            }
-          });
-          // Deduplicate by logical key: (projectId, equipmentTag, atpCode, atpSubType)
-          const uniqueCASMap = new Map<string, CASActivity>();
-          for (const item of casMap.values()) {
-            if (!item || !item.equipmentTag) continue;
-            const tag = item.equipmentTag.trim().toUpperCase();
-            const subType = item.atpSubType || '';
-            const logicalKey = `${item.projectId || ''}__${tag}__${item.atpCode}__${subType}`;
-
-            if (!uniqueCASMap.has(logicalKey)) {
-              uniqueCASMap.set(logicalKey, item);
-            } else {
-              // Prefer non-planned or active record if duplicate exists
-              const existing = uniqueCASMap.get(logicalKey)!;
-              if (item.status !== 'Planned' && existing.status === 'Planned') {
-                uniqueCASMap.set(logicalKey, item);
-              }
-            }
-          }
-          const allCAS = Array.from(uniqueCASMap.values());
-          setCasActivities(allCAS);
-          setTotalCASCount(allCAS.length);
-          setLastSyncTime(new Date());
-        },
-        (error) => {
-          console.warn('[Firestore Realtime] CAS listener notice:', error.message);
-          try {
-            handleFirestoreError(error, OperationType.GET, casPath);
-          } catch {
-            // caught
-          }
-        }
-      );
-      unsubs.push(unsubCAS);
-
-      // 7. Live Equipment (Deduplicated strictly by unique equipment identity)
-      const eqPath = 'equipment';
-      const unsubEquipment = onSnapshot(
-        collection(db, eqPath),
-        (snapshot) => {
-          const eqMap = new Map<string, EquipmentItem>();
-          // 1. Chunks first
-          snapshot.forEach((d) => {
-            const data = d.data();
-            if (Array.isArray(data.items)) {
-              for (const it of data.items) {
-                if (it && (it.tag || it.id)) {
-                  const key = (it.tag || '').trim().toUpperCase() || it.id;
-                  eqMap.set(key, it as EquipmentItem);
-                }
-              }
-            }
-          });
-          // 2. Individual documents override chunks
-          snapshot.forEach((d) => {
-            const data = d.data();
-            if (!Array.isArray(data.items) && (data.tag || data.id)) {
-              const key = (data.tag || '').trim().toUpperCase() || data.id;
-              eqMap.set(key, { ...data, id: data.id || d.id } as EquipmentItem);
-            }
-          });
-          const allEq = Array.from(eqMap.values());
-          setEquipment(allEq);
-          setLastSyncTime(new Date());
-        },
-        (error) => {
-          console.warn('[Firestore Realtime] Equipment listener notice:', error.message);
-          try {
-            handleFirestoreError(error, OperationType.GET, eqPath);
-          } catch {
-            // caught
-          }
-        }
-      );
-      unsubs.push(unsubEquipment);
-
-      // 8. Live Executions
-      const execPath = 'executions';
-      const unsubExecutions = onSnapshot(
-        collection(db, execPath),
-        (snapshot) => {
-          const allExecs: TestExecution[] = [];
-          snapshot.forEach((d) => {
-            const data = d.data() as TestExecution;
-            if (data.id) allExecs.push(data);
-          });
-          setExecutions(allExecs);
-          setLastSyncTime(new Date());
-        },
-        (error) => {
-          console.warn('[Firestore Realtime] Executions listener notice:', error.message);
-          try {
-            handleFirestoreError(error, OperationType.GET, execPath);
-          } catch {
-            // caught
-          }
-        }
-      );
-      unsubs.push(unsubExecutions);
-
-      // 9. Live Approvals
-      const apprPath = 'approvals';
-      const unsubApprovals = onSnapshot(
-        collection(db, apprPath),
-        (snapshot) => {
-          const allApprs: AdminApproval[] = [];
-          snapshot.forEach((d) => {
-            const data = d.data() as AdminApproval;
-            if (data.id) allApprs.push(data);
-          });
-          setApprovals(allApprs);
-          setLastSyncTime(new Date());
-        },
-        (error) => {
-          console.warn('[Firestore Realtime] Approvals listener notice:', error.message);
-          try {
-            handleFirestoreError(error, OperationType.GET, apprPath);
-          } catch {
-            // caught
-          }
-        }
-      );
-      unsubs.push(unsubApprovals);
-
-      // 10. Live Checklists
-      const chkPath = 'checklists';
-      const unsubChecklists = onSnapshot(
-        collection(db, chkPath),
-        (snapshot) => {
-          const allChks: Checklist[] = [];
-          snapshot.forEach((d) => {
-            const data = d.data() as Checklist;
-            if (data.id) allChks.push(data);
-          });
-          allChks.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-          setChecklists(allChks);
-          setLastSyncTime(new Date());
-        },
-        (error) => {
-          console.warn('[Firestore Realtime] Checklists listener notice:', error.message);
-          try {
-            handleFirestoreError(error, OperationType.GET, chkPath);
-          } catch {
-            // caught
-          }
-        }
-      );
-      unsubs.push(unsubChecklists);
-
-      setLoadingRealtime(false);
     } catch (err) {
-      console.error('[Firestore Realtime] Fatal listener error:', err);
-      setRealtimeConnected(false);
+      console.warn('[Firestore Realtime] Listener setup notice:', err);
     }
 
-    // Dual-channel real-time bridge: Also connect to SSE server event stream for instant pushes
+    // Primary real-time channel: SSE server event stream for instant authoritative updates
     let sseSource: EventSource | null = null;
     try {
       sseSource = new EventSource('/api/realtime');
+      sseSource.onopen = () => {
+        setRealtimeConnected(true);
+      };
       sseSource.addEventListener('mep_event', (event) => {
         try {
           const parsed = JSON.parse(event.data);
           if (parsed && parsed.type) {
+            scheduleRefreshAll();
             broadcastRefresh();
             setLastSyncTime(new Date());
           }
-        } catch (e) {
+        } catch {
           // non-fatal
         }
       });
       sseSource.onerror = () => {
         // SSE auto-reconnects
       };
-    } catch (e) {
+    } catch {
       // SSE optional fallback
     }
 
     return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
       unsubs.forEach((unsub) => {
         try {
           unsub();
-        } catch (e) {
+        } catch {
           // ignore cleanup errors
         }
       });
@@ -536,36 +485,7 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       }
     };
-  }, [user]);
-
-  // Initial HTTP baseline hydration
-  const refreshAll = async () => {
-    try {
-      const [p, u, a, eq, chkList] = await Promise.all([
-        api.getProjects().catch(() => []),
-        api.getUsers().catch(() => []),
-        api.getAssignments().catch(() => []),
-        api.getEquipment().catch(() => []),
-        api.getChecklists().catch(() => []),
-      ]);
-      setProjects(p);
-      setTeamMembers(u);
-      setTasks(a);
-      // Deduplicate equipment baseline
-      const eqMap = new Map<string, EquipmentItem>();
-      (eq || []).forEach((item: EquipmentItem) => {
-        const key = `${item.projectId || ''}__${(item.tag || '').trim().toUpperCase()}`;
-        if (!eqMap.has(key)) eqMap.set(key, item);
-      });
-      setEquipment(Array.from(eqMap.values()));
-      if (Array.isArray(chkList) && chkList.length > 0) {
-        setChecklists(chkList);
-      }
-      setLastSyncTime(new Date());
-    } catch (err) {
-      console.error('Refresh all error:', err);
-    }
-  };
+  }, [user?.id]);
 
   return (
     <RealtimeContext.Provider
@@ -581,6 +501,9 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         executions,
         approvals,
         checklists,
+        twrDocuments,
+        testSubmissions,
+        equipmentHistory,
         totalCASCount,
         realtimeConnected,
         lastSyncTime,

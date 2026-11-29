@@ -1,4 +1,4 @@
-import { initializeApp } from 'firebase/app';
+import { deleteApp, initializeApp } from 'firebase/app';
 import {
   collection,
   deleteDoc,
@@ -7,6 +7,7 @@ import {
   getDocs,
   getFirestore,
   setDoc,
+  terminate,
   writeBatch,
 } from 'firebase/firestore';
 import fs from 'fs';
@@ -17,12 +18,15 @@ import {
   BuildingArea,
   CASActivity,
   Checklist,
+  EquipmentHistoryEntry,
   EquipmentItem,
   NotificationItem,
   Project,
   SystemSettings,
+  TWRDocument,
   TaskAssignment,
   TestExecution,
+  TestSubmissionRevision,
   User,
   UserSettings,
   canonicalTag,
@@ -33,8 +37,8 @@ import {
 const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
 const firebaseConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
 
-export const firebaseApp = initializeApp(firebaseConfig);
-export const firestore = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+export let firebaseApp = initializeApp(firebaseConfig);
+export let firestore = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
 
 export interface FirestoreDatabaseState {
   users: User[];
@@ -50,6 +54,9 @@ export interface FirestoreDatabaseState {
   assignments: TaskAssignment[];
   executions: TestExecution[];
   approvals: AdminApproval[];
+  twrDocuments: TWRDocument[];
+  testSubmissions: TestSubmissionRevision[];
+  equipmentHistory: EquipmentHistoryEntry[];
   notifications: NotificationItem[];
   auditLog: AuditLogEntry[];
 }
@@ -63,6 +70,84 @@ function cleanForFirestore<T>(data: T): T {
 }
 
 class FirestoreService {
+  private writeQuotaExhaustedUntil = 0;
+  private resettingPromise: Promise<void> | null = null;
+
+  public isWriteQuotaPaused(): boolean {
+    return Date.now() < this.writeQuotaExhaustedUntil;
+  }
+
+  private async resetFirestoreInstance(): Promise<void> {
+    if (this.resettingPromise) return this.resettingPromise;
+    this.resettingPromise = (async () => {
+      try {
+        const oldFs = firestore;
+        const oldApp = firebaseApp;
+        const nextApp = initializeApp(firebaseConfig, `mep-server-${Date.now()}`);
+        const nextFs = getFirestore(nextApp, firebaseConfig.firestoreDatabaseId);
+        firebaseApp = nextApp;
+        firestore = nextFs;
+        await terminate(oldFs).catch(() => {});
+        await deleteApp(oldApp).catch(() => {});
+      } catch (err) {
+        console.warn('[Firestore] Notice resetting Firestore client:', err);
+      } finally {
+        this.resettingPromise = null;
+      }
+    })();
+    return this.resettingPromise;
+  }
+
+  public async runSafeWrite(label: string, op: () => Promise<any>, timeoutMs = 3500): Promise<boolean> {
+    if (this.isWriteQuotaPaused()) {
+      return false;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const outcome = await Promise.race<'ok' | 'timeout'>([
+        op().then(() => 'ok' as const),
+        new Promise<'timeout'>((resolve) => {
+          timer = setTimeout(() => resolve('timeout'), timeoutMs);
+        }),
+      ]);
+      if (outcome === 'timeout') {
+        if (!this.isWriteQuotaPaused()) {
+          console.warn(
+            `[Firestore] Write timeout/quota backoff on "${label}". Halting queued SDK write retries for 15m; local durable storage remains active.`
+          );
+        }
+        this.writeQuotaExhaustedUntil = Date.now() + 15 * 60_000;
+        await this.resetFirestoreInstance();
+        return false;
+      }
+      return true;
+    } catch (err: any) {
+      const msg = String(err?.code || err?.message || err);
+      if (msg.includes('resource-exhausted') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('Quota')) {
+        if (!this.isWriteQuotaPaused()) {
+          console.warn(
+            `[Firestore] Free daily write quota exceeded on "${label}". Halting SDK write retries for 15m; local durable storage remains active.`
+          );
+        }
+        this.writeQuotaExhaustedUntil = Date.now() + 15 * 60_000;
+        await this.resetFirestoreInstance();
+      } else {
+        console.error(`[Firestore] Error in "${label}":`, err);
+      }
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  public async safeSetDoc(refDoc: any, payload: any, label = 'setDoc'): Promise<boolean> {
+    return this.runSafeWrite(label, () => setDoc(refDoc, payload));
+  }
+
+  public async safeDeleteDoc(refDoc: any, label = 'deleteDoc'): Promise<boolean> {
+    return this.runSafeWrite(label, () => deleteDoc(refDoc));
+  }
+
   /**
    * Check if Firestore has previously been initialized with persistent data
    */
@@ -247,8 +332,33 @@ class FirestoreService {
         return (a.activityNumber || '').localeCompare(b.activityNumber || '');
       });
 
+      // 16. TWR Documents, Test Submission Revisions & Equipment History
+      const twrDocuments: TWRDocument[] = [];
+      const eqChunksSnap = await getDocs(collection(firestore, 'equipmentChunks'));
+      eqChunksSnap.forEach((d) => {
+        const data = d.data();
+        if (data && data.recordType === 'TWRDocument' && data.id) {
+          const { recordType, ...rest } = data;
+          twrDocuments.push(rest as TWRDocument);
+        }
+      });
+
+      const testSubmissions: TestSubmissionRevision[] = [];
+      const equipmentHistory: EquipmentHistoryEntry[] = [];
+      const casChunksSnap = await getDocs(collection(firestore, 'casChunks'));
+      casChunksSnap.forEach((d) => {
+        const data = d.data();
+        if (data && data.recordType === 'TestSubmissionRevision' && data.id) {
+          const { recordType, ...rest } = data;
+          testSubmissions.push(rest as TestSubmissionRevision);
+        } else if (data && data.recordType === 'EquipmentHistoryEntry' && data.id) {
+          const { recordType, ...rest } = data;
+          equipmentHistory.push(rest as EquipmentHistoryEntry);
+        }
+      });
+
       console.log(
-        `[Firestore] Successfully loaded from Cloud Firestore: ${users.length} users, ${projects.length} projects, ${assignments.length} tasks, ${equipment.length} equipment units, ${Object.keys(userSettings).length} user settings.`
+        `[Firestore] Successfully loaded from Cloud Firestore: ${users.length} users, ${projects.length} projects, ${assignments.length} tasks, ${equipment.length} equipment units, ${twrDocuments.length} TWR docs, ${testSubmissions.length} submissions.`
       );
 
       return {
@@ -265,6 +375,9 @@ class FirestoreService {
         assignments,
         executions,
         approvals,
+        twrDocuments,
+        testSubmissions,
+        equipmentHistory,
         notifications,
         auditLog,
       };
@@ -283,62 +396,73 @@ class FirestoreService {
 
       // 1. Save Projects
       for (const p of state.projects) {
-        await setDoc(doc(firestore, 'projects', p.id), p);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeSetDoc(doc(firestore, 'projects', p.id), cleanForFirestore(p), 'seedProject');
       }
 
       // 2. Save Buildings
       for (const b of state.buildings) {
-        await setDoc(doc(firestore, 'buildings', b.id), b);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeSetDoc(doc(firestore, 'buildings', b.id), cleanForFirestore(b), 'seedBuilding');
       }
 
       // 3. Save Users
       for (const u of state.users) {
-        await setDoc(doc(firestore, 'users', u.id), u);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeSetDoc(doc(firestore, 'users', u.id), cleanForFirestore(u), 'seedUser');
       }
 
       // 4. Save Credentials
       for (const [userId, hash] of Object.entries(state.userCredentials)) {
-        await setDoc(doc(firestore, 'credentials', userId), { id: userId, passwordHash: hash });
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeSetDoc(doc(firestore, 'credentials', userId), { id: userId, passwordHash: hash }, 'seedCred');
       }
 
       // 5. Save Checklists
       for (const c of state.checklists) {
-        await setDoc(doc(firestore, 'checklists', c.id), c);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeSetDoc(doc(firestore, 'checklists', c.id), cleanForFirestore(c), 'seedChecklist');
       }
 
       // 6. Save Assignments (Tasks)
       for (const a of state.assignments) {
-        await setDoc(doc(firestore, 'assignments', a.id), a);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeSetDoc(doc(firestore, 'assignments', a.id), cleanForFirestore(a), 'seedAssignment');
       }
 
       // 7. Save Executions
       for (const e of state.executions) {
-        await setDoc(doc(firestore, 'executions', e.id), e);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeSetDoc(doc(firestore, 'executions', e.id), cleanForFirestore(e), 'seedExecution');
       }
 
       // 8. Save Approvals
       for (const app of state.approvals) {
-        await setDoc(doc(firestore, 'approvals', app.id), app);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeSetDoc(doc(firestore, 'approvals', app.id), cleanForFirestore(app), 'seedApproval');
       }
 
       // 9. Save Notifications
       for (const n of state.notifications) {
-        await setDoc(doc(firestore, 'notifications', n.id), n);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeSetDoc(doc(firestore, 'notifications', n.id), cleanForFirestore(n), 'seedNotification');
       }
 
       // 10. Save Audit Log
       for (const l of state.auditLog) {
-        await setDoc(doc(firestore, 'auditLog', l.id), l);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeSetDoc(doc(firestore, 'auditLog', l.id), cleanForFirestore(l), 'seedAuditLog');
       }
 
       // 11. Save System Settings
-      if (state.systemSettings) {
-        await setDoc(doc(firestore, 'systemSettings', 'global'), state.systemSettings);
+      if (state.systemSettings && !this.isWriteQuotaPaused()) {
+        await this.safeSetDoc(doc(firestore, 'systemSettings', 'global'), cleanForFirestore(state.systemSettings), 'seedSysSettings');
       }
 
       // 12. Save User Settings
       for (const [userId, us] of Object.entries(state.userSettings)) {
-        await setDoc(doc(firestore, 'userSettings', userId), us);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeSetDoc(doc(firestore, 'userSettings', userId), cleanForFirestore(us), 'seedUserSettings');
       }
 
       // 13. Save Equipment in Chunks
@@ -348,15 +472,19 @@ class FirestoreService {
       await this.saveCASChunks(state.casActivities);
 
       // 15. Set Initialized Flag
-      await setDoc(doc(firestore, 'meta', 'init'), {
-        initialized: true,
-        version: '1.0',
-        seededAt: new Date().toISOString(),
-        projectCount: state.projects.length,
-        userCount: state.users.length,
-        taskCount: state.assignments.length,
-        equipmentCount: state.equipment.length,
-      });
+      await this.safeSetDoc(
+        doc(firestore, 'meta', 'init'),
+        {
+          initialized: true,
+          version: '1.0',
+          seededAt: new Date().toISOString(),
+          projectCount: state.projects.length,
+          userCount: state.users.length,
+          taskCount: state.assignments.length,
+          equipmentCount: state.equipment.length,
+        },
+        'seedMetaInit'
+      );
 
       console.log('[Firestore] Cloud Firestore database successfully initialized and permanently persisted!');
     } catch (err) {
@@ -366,28 +494,35 @@ class FirestoreService {
 
   // Equipment chunking
   public async saveEquipmentChunks(equipment: EquipmentItem[]): Promise<void> {
+    if (this.isWriteQuotaPaused()) return;
     try {
       const chunkCount = Math.ceil(equipment.length / EQUIPMENT_CHUNK_SIZE) || 1;
       for (let i = 0; i < chunkCount; i++) {
+        if (this.isWriteQuotaPaused()) return;
         const slice = equipment.slice(i * EQUIPMENT_CHUNK_SIZE, (i + 1) * EQUIPMENT_CHUNK_SIZE);
-        await setDoc(doc(firestore, 'equipment', `chunk_${i}`), {
-          chunkIndex: i,
-          itemCount: slice.length,
-          items: cleanForFirestore(slice),
-          updatedAt: new Date().toISOString(),
-        });
+        const ok = await this.safeSetDoc(
+          doc(firestore, 'equipment', `chunk_${i}`),
+          {
+            chunkIndex: i,
+            itemCount: slice.length,
+            items: cleanForFirestore(slice),
+            updatedAt: new Date().toISOString(),
+          },
+          `saveEquipmentChunks:${i}`
+        );
+        if (!ok) return;
       }
       // Delete any leftover older chunks beyond chunkCount, or lingering individual docs
       const existing = await getDocs(collection(firestore, 'equipment'));
       for (const d of existing.docs) {
+        if (this.isWriteQuotaPaused()) return;
         if (d.id.startsWith('chunk_')) {
           const idx = parseInt(d.id.replace('chunk_', ''), 10);
           if (!isNaN(idx) && idx >= chunkCount) {
-            await deleteDoc(d.ref);
+            await this.safeDeleteDoc(d.ref, `pruneEquipmentChunk:${d.id}`);
           }
         } else {
-          // Lingering individual doc - remove it to maintain single source of truth in chunks
-          await deleteDoc(d.ref).catch(() => {});
+          await this.safeDeleteDoc(d.ref, `pruneEquipmentDoc:${d.id}`);
         }
       }
     } catch (err) {
@@ -397,6 +532,7 @@ class FirestoreService {
 
   // CAS Activities chunking
   public async saveCASChunks(activities: CASActivity[]): Promise<void> {
+    if (this.isWriteQuotaPaused()) return;
     try {
       const sorted = [...activities].sort((a, b) => {
         const numA = parseCASNumber(a.activityNumber);
@@ -406,25 +542,30 @@ class FirestoreService {
       });
       const chunkCount = Math.ceil(sorted.length / CAS_CHUNK_SIZE) || 1;
       for (let i = 0; i < chunkCount; i++) {
+        if (this.isWriteQuotaPaused()) return;
         const slice = sorted.slice(i * CAS_CHUNK_SIZE, (i + 1) * CAS_CHUNK_SIZE);
-        await setDoc(doc(firestore, 'casActivities', `chunk_${i}`), {
-          chunkIndex: i,
-          itemCount: slice.length,
-          items: cleanForFirestore(slice),
-          updatedAt: new Date().toISOString(),
-        });
+        const ok = await this.safeSetDoc(
+          doc(firestore, 'casActivities', `chunk_${i}`),
+          {
+            chunkIndex: i,
+            itemCount: slice.length,
+            items: cleanForFirestore(slice),
+            updatedAt: new Date().toISOString(),
+          },
+          `saveCASChunks:${i}`
+        );
+        if (!ok) return;
       }
-      // Delete any leftover older chunks beyond chunkCount, and remove lingering individual docs
       const existing = await getDocs(collection(firestore, 'casActivities'));
       for (const d of existing.docs) {
+        if (this.isWriteQuotaPaused()) return;
         if (d.id.startsWith('chunk_')) {
           const idx = parseInt(d.id.replace('chunk_', ''), 10);
           if (!isNaN(idx) && idx >= chunkCount) {
-            await deleteDoc(d.ref);
+            await this.safeDeleteDoc(d.ref, `pruneCASChunk:${d.id}`);
           }
         } else {
-          // Lingering individual doc - remove it to maintain single source of truth in chunks
-          await deleteDoc(d.ref).catch(() => {});
+          await this.safeDeleteDoc(d.ref, `pruneCASDoc:${d.id}`);
         }
       }
     } catch (err) {
@@ -433,220 +574,148 @@ class FirestoreService {
   }
 
   // Granular Real-time Mutation Handlers
-  public async saveProject(project: Project): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'projects', project.id), project);
-    } catch (err) {
-      console.error('[Firestore] Error saving project:', err);
-    }
+  public async saveProject(project: Project): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'projects', project.id), cleanForFirestore(project), 'saveProject');
   }
 
-  public async deleteProject(projectId: string): Promise<void> {
-    try {
-      await deleteDoc(doc(firestore, 'projects', projectId));
-    } catch (err) {
-      console.error('[Firestore] Error deleting project:', err);
-    }
+  public async deleteProject(projectId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'projects', projectId), 'deleteProject');
   }
 
-  public async saveBuilding(building: BuildingArea): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'buildings', building.id), building);
-    } catch (err) {
-      console.error('[Firestore] Error saving building:', err);
-    }
+  public async saveBuilding(building: BuildingArea): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'buildings', building.id), cleanForFirestore(building), 'saveBuilding');
   }
 
-  public async deleteBuilding(buildingId: string): Promise<void> {
-    try {
-      await deleteDoc(doc(firestore, 'buildings', buildingId));
-    } catch (err) {
-      console.error('[Firestore] Error deleting building:', err);
-    }
+  public async deleteBuilding(buildingId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'buildings', buildingId), 'deleteBuilding');
   }
 
-  public async saveUser(user: User): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'users', user.id), user);
-    } catch (err) {
-      console.error('[Firestore] Error saving user:', err);
-    }
+  public async saveUser(user: User): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'users', user.id), cleanForFirestore(user), 'saveUser');
   }
 
-  public async deleteUser(userId: string): Promise<void> {
-    try {
-      await deleteDoc(doc(firestore, 'users', userId));
-    } catch (err) {
-      console.error('[Firestore] Error deleting user:', err);
-    }
+  public async deleteUser(userId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'users', userId), 'deleteUser');
   }
 
-  public async saveCredential(userId: string, passwordHash: string): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'credentials', userId), { id: userId, passwordHash });
-    } catch (err) {
-      console.error('[Firestore] Error saving credentials:', err);
-    }
+  public async saveCredential(userId: string, passwordHash: string): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'credentials', userId), { id: userId, passwordHash }, 'saveCredential');
   }
 
-  public async deleteCredential(userId: string): Promise<void> {
-    try {
-      await deleteDoc(doc(firestore, 'credentials', userId));
-    } catch (err) {
-      console.error('[Firestore] Error deleting credentials:', err);
-    }
+  public async deleteCredential(userId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'credentials', userId), 'deleteCredential');
   }
 
-  public async saveSession(token: string, session: { userId: string; createdAt: number }): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'sessions', token), session);
-    } catch (err) {
-      console.warn('[Firestore] Notice saving session:', err);
-    }
+  public async saveSession(token: string, session: { userId: string; createdAt: number }): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'sessions', token), session, 'saveSession');
   }
 
-  public async deleteSession(token: string): Promise<void> {
-    try {
-      await deleteDoc(doc(firestore, 'sessions', token));
-    } catch (err) {
-      console.warn('[Firestore] Notice deleting session:', err);
-    }
+  public async deleteSession(token: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'sessions', token), 'deleteSession');
   }
 
-  public async saveAssignment(asg: TaskAssignment): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'assignments', asg.id), cleanForFirestore(asg));
-    } catch (err) {
-      console.error('[Firestore] Error saving assignment:', err);
-    }
+  public async saveAssignment(asg: TaskAssignment): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'assignments', asg.id), cleanForFirestore(asg), 'saveAssignment');
   }
 
-  public async deleteAssignment(assignmentId: string): Promise<void> {
-    try {
-      await deleteDoc(doc(firestore, 'assignments', assignmentId));
-    } catch (err) {
-      console.error('[Firestore] Error deleting assignment:', err);
-    }
+  public async deleteAssignment(assignmentId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'assignments', assignmentId), 'deleteAssignment');
   }
 
-  public async saveCASActivity(cas: CASActivity): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'casActivities', cas.id), cleanForFirestore(cas));
-    } catch (err) {
-      console.error('[Firestore] Error saving CAS activity:', err);
-    }
+  public async saveCASActivity(cas: CASActivity): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'casActivities', cas.id), cleanForFirestore(cas), 'saveCASActivity');
   }
 
-  public async deleteCASActivity(casId: string): Promise<void> {
-    try {
-      await deleteDoc(doc(firestore, 'casActivities', casId));
-    } catch (err) {
-      console.error('[Firestore] Error deleting CAS activity:', err);
-    }
+  public async deleteCASActivity(casId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'casActivities', casId), 'deleteCASActivity');
   }
 
-  public async saveEquipment(eq: EquipmentItem): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'equipment', eq.id), cleanForFirestore(eq));
-    } catch (err) {
-      console.error('[Firestore] Error saving equipment item:', err);
-    }
+  public async saveEquipment(eq: EquipmentItem): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'equipment', eq.id), cleanForFirestore(eq), 'saveEquipment');
   }
 
-  public async deleteEquipment(eqId: string): Promise<void> {
-    try {
-      await deleteDoc(doc(firestore, 'equipment', eqId));
-    } catch (err) {
-      console.error('[Firestore] Error deleting equipment item:', err);
-    }
+  public async deleteEquipment(eqId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'equipment', eqId), 'deleteEquipment');
   }
 
-  public async saveExecution(exec: TestExecution): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'executions', exec.id), cleanForFirestore(exec));
-    } catch (err) {
-      console.error('[Firestore] Error saving test execution:', err);
-    }
+  public async saveExecution(exec: TestExecution): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'executions', exec.id), cleanForFirestore(exec), 'saveExecution');
   }
 
-  public async deleteExecution(executionId: string): Promise<void> {
-    try {
-      await deleteDoc(doc(firestore, 'executions', executionId));
-    } catch (err) {
-      console.error('[Firestore] Error deleting test execution:', err);
-    }
+  public async deleteExecution(executionId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'executions', executionId), 'deleteExecution');
   }
 
-  public async saveApproval(approval: AdminApproval): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'approvals', approval.id), cleanForFirestore(approval));
-    } catch (err) {
-      console.error('[Firestore] Error saving approval:', err);
-    }
+  public async saveApproval(approval: AdminApproval): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'approvals', approval.id), cleanForFirestore(approval), 'saveApproval');
   }
 
-  public async deleteApproval(approvalId: string): Promise<void> {
-    try {
-      await deleteDoc(doc(firestore, 'approvals', approvalId));
-    } catch (err) {
-      console.error('[Firestore] Error deleting approval:', err);
-    }
+  public async deleteApproval(approvalId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'approvals', approvalId), 'deleteApproval');
   }
 
-  public async saveChecklist(checklist: Checklist): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'checklists', checklist.id), cleanForFirestore(checklist));
-    } catch (err) {
-      console.error('[Firestore] Error saving checklist:', err);
-    }
+  public async saveChecklist(checklist: Checklist): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'checklists', checklist.id), cleanForFirestore(checklist), 'saveChecklist');
   }
 
-  public async deleteChecklist(checklistId: string): Promise<void> {
-    try {
-      await deleteDoc(doc(firestore, 'checklists', checklistId));
-    } catch (err) {
-      console.error('[Firestore] Error deleting checklist:', err);
-    }
+  public async deleteChecklist(checklistId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'checklists', checklistId), 'deleteChecklist');
   }
 
-  public async saveUserSettings(userId: string, settings: UserSettings): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'userSettings', userId), cleanForFirestore(settings));
-    } catch (err) {
-      console.error('[Firestore] Error saving user settings:', err);
-    }
+  public async saveUserSettings(userId: string, settings: UserSettings): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'userSettings', userId), cleanForFirestore(settings), 'saveUserSettings');
   }
 
-  public async saveSystemSettings(settings: SystemSettings): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'systemSettings', 'global'), cleanForFirestore(settings));
-    } catch (err) {
-      console.error('[Firestore] Error saving system settings:', err);
-    }
+  public async saveSystemSettings(settings: SystemSettings): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'systemSettings', 'global'), cleanForFirestore(settings), 'saveSystemSettings');
   }
 
-  public async saveNotification(notification: NotificationItem): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'notifications', notification.id), cleanForFirestore(notification));
-    } catch (err) {
-      console.error('[Firestore] Error saving notification:', err);
-    }
+  public async saveNotification(notification: NotificationItem): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'notifications', notification.id), cleanForFirestore(notification), 'saveNotification');
   }
 
-  public async deleteNotification(notificationId: string): Promise<void> {
-    try {
-      await deleteDoc(doc(firestore, 'notifications', notificationId));
-    } catch (err) {
-      console.error('[Firestore] Error deleting notification:', err);
-    }
+  public async deleteNotification(notificationId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'notifications', notificationId), 'deleteNotification');
   }
 
-  public async saveAuditLog(entry: AuditLogEntry): Promise<void> {
-    try {
-      await setDoc(doc(firestore, 'auditLog', entry.id), cleanForFirestore(entry));
-    } catch (err) {
-      console.error('[Firestore] Error saving audit log entry:', err);
-    }
+  public async saveAuditLog(entry: AuditLogEntry): Promise<boolean> {
+    return this.safeSetDoc(doc(firestore, 'auditLog', entry.id), cleanForFirestore(entry), 'saveAuditLog');
+  }
+
+  public async saveTWRDocument(twr: TWRDocument): Promise<boolean> {
+    return this.safeSetDoc(
+      doc(firestore, 'equipmentChunks', `twrdoc_${twr.id}`),
+      cleanForFirestore({ ...twr, recordType: 'TWRDocument' }),
+      'saveTWRDocument'
+    );
+  }
+
+  public async deleteTWRDocument(twrId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'equipmentChunks', `twrdoc_${twrId}`), 'deleteTWRDocument');
+  }
+
+  public async saveTestSubmission(sub: TestSubmissionRevision): Promise<boolean> {
+    return this.safeSetDoc(
+      doc(firestore, 'casChunks', `testsub_${sub.id}`),
+      cleanForFirestore({ ...sub, recordType: 'TestSubmissionRevision' }),
+      'saveTestSubmission'
+    );
+  }
+
+  public async deleteTestSubmission(subId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'casChunks', `testsub_${subId}`), 'deleteTestSubmission');
+  }
+
+  public async saveEquipmentHistory(entry: EquipmentHistoryEntry): Promise<boolean> {
+    return this.safeSetDoc(
+      doc(firestore, 'casChunks', `eqhist_${entry.id}`),
+      cleanForFirestore({ ...entry, recordType: 'EquipmentHistoryEntry' }),
+      'saveEquipmentHistory'
+    );
+  }
+
+  public async deleteEquipmentHistory(entryId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'casChunks', `eqhist_${entryId}`), 'deleteEquipmentHistory');
   }
 
   /**
@@ -659,19 +728,22 @@ class FirestoreService {
       // 1. Delete all assignments docs
       const asgSnap = await getDocs(collection(firestore, 'assignments'));
       for (const d of asgSnap.docs) {
-        await deleteDoc(d.ref);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeDeleteDoc(d.ref, `clearAsg:${d.id}`);
       }
 
       // 2. Delete all executions docs
       const execSnap = await getDocs(collection(firestore, 'executions'));
       for (const d of execSnap.docs) {
-        await deleteDoc(d.ref);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeDeleteDoc(d.ref, `clearExec:${d.id}`);
       }
 
       // 3. Delete all approvals docs
       const appSnap = await getDocs(collection(firestore, 'approvals'));
       for (const d of appSnap.docs) {
-        await deleteDoc(d.ref);
+        if (this.isWriteQuotaPaused()) return;
+        await this.safeDeleteDoc(d.ref, `clearAppr:${d.id}`);
       }
 
       console.log('[Firestore] All assignments, executions, and approvals successfully cleared.');
@@ -691,7 +763,8 @@ class FirestoreService {
       const deleteCollectionDocs = async (collectionName: string) => {
         const snap = await getDocs(collection(firestore, collectionName));
         for (const d of snap.docs) {
-          await deleteDoc(d.ref);
+          if (this.isWriteQuotaPaused()) return;
+          await this.safeDeleteDoc(d.ref, `wipe:${collectionName}:${d.id}`);
         }
       };
 
@@ -712,7 +785,8 @@ class FirestoreService {
       const usersSnap = await getDocs(collection(firestore, 'users'));
       for (const d of usersSnap.docs) {
         if (d.id !== adminUser.id) {
-          await deleteDoc(d.ref);
+          if (this.isWriteQuotaPaused()) return;
+          await this.safeDeleteDoc(d.ref, `wipeUser:${d.id}`);
         }
       }
 
@@ -720,35 +794,48 @@ class FirestoreService {
       const credsSnap = await getDocs(collection(firestore, 'credentials'));
       for (const d of credsSnap.docs) {
         if (d.id !== adminUser.id) {
-          await deleteDoc(d.ref);
+          if (this.isWriteQuotaPaused()) return;
+          await this.safeDeleteDoc(d.ref, `wipeCred:${d.id}`);
         }
       }
 
       // Preserve clean admin user
-      await setDoc(doc(firestore, 'users', adminUser.id), {
-        ...adminUser,
-        projectIds: [],
-        primaryProjectId: '',
-      });
+      await this.safeSetDoc(
+        doc(firestore, 'users', adminUser.id),
+        cleanForFirestore({
+          ...adminUser,
+          projectIds: [],
+          primaryProjectId: '',
+        }),
+        'wipeSeedAdmin'
+      );
 
       // Preserve admin credential
-      await setDoc(doc(firestore, 'credentials', adminUser.id), {
-        id: adminUser.id,
-        passwordHash,
-      });
+      await this.safeSetDoc(
+        doc(firestore, 'credentials', adminUser.id),
+        {
+          id: adminUser.id,
+          passwordHash,
+        },
+        'wipeSeedAdminCred'
+      );
 
       // Mark meta/init as initialized in clean zero state
-      await setDoc(doc(firestore, 'meta', 'init'), {
-        initialized: true,
-        clean: true,
-        version: '2.0',
-        projectCount: 0,
-        userCount: 1,
-        taskCount: 0,
-        equipmentCount: 0,
-        casCount: 0,
-        wipedAt: new Date().toISOString(),
-      });
+      await this.safeSetDoc(
+        doc(firestore, 'meta', 'init'),
+        {
+          initialized: true,
+          clean: true,
+          version: '2.0',
+          projectCount: 0,
+          userCount: 1,
+          taskCount: 0,
+          equipmentCount: 0,
+          casCount: 0,
+          wipedAt: new Date().toISOString(),
+        },
+        'wipeSeedMeta'
+      );
 
       console.log('[Firestore] Cloud Firestore successfully purged to clean zero state.');
     } catch (err) {

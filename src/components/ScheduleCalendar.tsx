@@ -26,9 +26,9 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({ onSelectAssi
   const [assignments, setAssignments] = useState<TaskAssignment[]>([]);
   const [loading, setLoading] = useState(false);
 
-  // Sync immediately with real-time tasks
+  // Sync immediately with real-time tasks (including empty array when tasks are deleted)
   useEffect(() => {
-    if (liveTasks && liveTasks.length > 0) {
+    if (liveTasks !== undefined) {
       setAssignments(liveTasks);
       setLoading(false);
     }
@@ -37,8 +37,8 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({ onSelectAssi
   const loadAssignments = async () => {
     try {
       if (liveTasks.length === 0) setLoading(true);
-      const data = await api.getAssignments();
-      if (liveTasks.length === 0) setAssignments(data);
+      const data = await api.getAssignments({ projectId: 'All' });
+      setAssignments(data);
     } catch (err) {
       console.error('Failed to load assignments for calendar:', err);
     } finally {

@@ -7,11 +7,13 @@ import {
   ExternalLink,
   FileCheck2,
   FileText,
+  FileUp,
   HardHat,
   MapPin,
   Play,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
   Wrench,
 } from 'lucide-react';
@@ -27,10 +29,11 @@ interface TeamDashboardProps {
 
 export const TeamDashboard: React.FC<TeamDashboardProps> = ({ onOpenExecution, onViewDetails }) => {
   const { user, triggerRefresh, broadcastRefresh } = useAuth();
-  const { tasks: liveTasks, realtimeConnected } = useRealtime();
+  const { tasks: liveTasks, twrDocuments: liveTwrs, realtimeConnected } = useRealtime();
   const [tasks, setTasks] = useState<TaskAssignment[]>([]);
   const [loading, setLoading] = useState(true);
   const [filterTab, setFilterTab] = useState<string>('All');
+  const [stageFilter, setStageFilter] = useState<'All' | 'Internal' | 'Consultant'>('All');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
 
   // Real-time synchronization whenever Firestore snapshot fires
@@ -48,10 +51,12 @@ export const TeamDashboard: React.FC<TeamDashboardProps> = ({ onOpenExecution, o
   const loadTasks = async () => {
     try {
       if (tasks.length === 0 && (!liveTasks || liveTasks.length === 0)) setLoading(true);
-      const data = await api.getAssignments();
-      if (!realtimeConnected) {
-        setTasks(data);
-      }
+      const data = await api.getAssignments({ projectId: 'All' });
+      const myTasks =
+        user?.role === 'admin'
+          ? data
+          : data.filter((t) => t.assignedToUserId === user?.id);
+      setTasks(myTasks);
     } catch (err) {
       console.error('Failed to load assignments:', err);
     } finally {
@@ -95,6 +100,8 @@ export const TeamDashboard: React.FC<TeamDashboardProps> = ({ onOpenExecution, o
   const todayStr = new Date().toISOString().split('T')[0];
 
   const filteredTasks = tasks.filter((t) => {
+    const taskStage = t.testStage || 'Internal';
+    if (stageFilter !== 'All' && taskStage !== stageFilter) return false;
     if (filterTab === 'All') return true;
     if (filterTab === 'Today') return t.scheduledDate === todayStr;
     if (filterTab === 'In Progress') return t.status === 'In Progress';
@@ -208,22 +215,55 @@ export const TeamDashboard: React.FC<TeamDashboardProps> = ({ onOpenExecution, o
         </div>
       </div>
 
-      {/* Filter Tabs Strip */}
-      <div className="flex space-x-1.5 overflow-x-auto border-b border-slate-800 pb-2">
-        {['All', 'Today', 'In Progress', 'Submitted', 'Returned', 'Retests', 'Completed'].map((tab) => (
+      {actionError && (
+        <div className="flex items-center justify-between rounded-xl border border-red-500/40 bg-red-950/30 px-4 py-2.5 text-xs text-red-200">
+          <div className="flex items-center space-x-2">
+            <AlertCircle className="h-4 w-4 text-red-400 shrink-0" />
+            <span>{actionError}</span>
+          </div>
           <button
-            key={tab}
-            id={`filter-task-${tab.toLowerCase().replace(' ', '-')}`}
-            onClick={() => setFilterTab(tab)}
-            className={`rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-all ${
-              filterTab === tab
-                ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-            }`}
+            onClick={() => setActionError(null)}
+            className="text-[11px] font-semibold text-red-300 hover:text-white ml-4"
           >
-            {tab}
+            Dismiss
           </button>
-        ))}
+        </div>
+      )}
+
+      {/* Filter Tabs Strip */}
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-slate-800 pb-2">
+        <div className="flex space-x-1.5 overflow-x-auto">
+          {['All', 'Today', 'In Progress', 'Submitted', 'Returned', 'Retests', 'Completed'].map((tab) => (
+            <button
+              key={tab}
+              id={`filter-task-${tab.toLowerCase().replace(' ', '-')}`}
+              onClick={() => setFilterTab(tab)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-all ${
+                filterTab === tab
+                  ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                  : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+              }`}
+            >
+              {tab}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center space-x-1 shrink-0">
+          {(['All', 'Internal', 'Consultant'] as const).map((stg) => (
+            <button
+              key={stg}
+              onClick={() => setStageFilter(stg)}
+              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                stageFilter === stg
+                  ? 'bg-slate-800 text-cyan-300 border border-cyan-500/40'
+                  : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              {stg === 'All' ? 'All Stages' : stg === 'Internal' ? 'Stage 1: Internal' : 'Stage 2: Consultant'}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Tasks List */}
@@ -256,12 +296,22 @@ export const TeamDashboard: React.FC<TeamDashboardProps> = ({ onOpenExecution, o
                 {/* Header: Task Title, Tag & Priority */}
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex-1">
-                    <div className="flex items-center space-x-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-mono text-sm font-bold text-cyan-400 tracking-wide">
                         {task.equipmentTag || 'EQ-UNIT'}
                       </span>
                       <span className="rounded bg-cyan-950 px-2 py-0.5 font-mono text-[10px] font-bold text-cyan-300 border border-cyan-800/40">
                         {task.atpCode} {task.atpSubType ? `• ${task.atpSubType}` : ''}
+                      </span>
+                      <span
+                        className={`inline-flex items-center space-x-1 rounded px-2 py-0.5 text-[10px] font-semibold border ${
+                          (task.testStage || 'Internal') === 'Consultant'
+                            ? 'bg-cyan-500/15 text-cyan-200 border-cyan-500/40'
+                            : 'bg-slate-800 text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        <ShieldCheck className="h-3 w-3 shrink-0" />
+                        <span>{(task.testStage || 'Internal') === 'Consultant' ? 'Stage 2: Consultant Test' : 'Stage 1: Internal Test'}</span>
                       </span>
                     </div>
                     <h4 className="text-sm font-bold text-white mt-1 line-clamp-1">
@@ -328,6 +378,49 @@ export const TeamDashboard: React.FC<TeamDashboardProps> = ({ onOpenExecution, o
                       : `Execute ${task.atpCode} verification per project IFC specifications and standard digital protocol. Record measured values and site photographic evidence.`}
                   </p>
                 </div>
+
+                {/* TWR Status Reminder for Stage 2 Consultant Tests */}
+                {(task.testStage || 'Internal') === 'Consultant' && (() => {
+                  const taskTwrs = (liveTwrs || []).filter(
+                    (twr) =>
+                      twr.assignmentId === task.id ||
+                      (task.latestTwrDocumentId && twr.id === task.latestTwrDocumentId)
+                  );
+                  const latestTwr =
+                    taskTwrs.find((twr) => twr.isLatestRevision !== false) ||
+                    taskTwrs[0];
+
+                  return (
+                    <div
+                      className={`mt-2.5 rounded-xl border p-2.5 text-xs ${
+                        latestTwr
+                          ? 'border-emerald-500/30 bg-emerald-950/20 text-emerald-200'
+                          : 'border-amber-500/35 bg-amber-950/20 text-amber-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center space-x-1.5 font-semibold text-[11px]">
+                          <FileUp className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            {latestTwr
+                              ? `TWR — Consultant Test: Uploaded (Rev ${latestTwr.revisionNumber})`
+                              : 'TWR Mandatory for Consultant Pass'}
+                          </span>
+                        </div>
+                        {latestTwr && (
+                          <span className="font-mono text-[10px] text-emerald-300 shrink-0">
+                            {latestTwr.approvalStatus}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] opacity-85 truncate">
+                        {latestTwr
+                          ? latestTwr.originalFileName
+                          : 'Upload signed/complete TWR document before submitting Consultant Pass.'}
+                      </p>
+                    </div>
+                  );
+                })()}
 
                 {/* Prominent Admin Comment for Retest / Return */}
                 {task.adminComment && (

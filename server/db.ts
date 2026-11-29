@@ -8,16 +8,23 @@ import {
   BuildingArea,
   CASActivity,
   Checklist,
+  ConsultantTestStatus,
   DashboardMetrics,
   Discipline,
   DisciplineType,
+  EquipmentHistoryEntry,
   EquipmentItem,
+  InternalTestStatus,
   NotificationItem,
+  OverallEquipmentStatus,
   Project,
   SystemSettings,
+  TWRDocument,
   TaskAssignment,
   TaskStatus,
   TestExecution,
+  TestStage,
+  TestSubmissionRevision,
   User,
   UserRole,
   UserSettings,
@@ -27,6 +34,7 @@ import { hashPassword } from './crypto.js';
 import { MEP_EQUIPMENT_LEGEND } from './mepLegend.js';
 import { realtimeHub } from './realtime.js';
 import { firestoreService } from './firestoreService.js';
+import { buildLogicalTWRFilePath, twrStorageService } from './twrStorage.js';
 
 export function normalizeTag(tag?: string): string {
   if (!tag) return '';
@@ -52,6 +60,14 @@ export function tagsMatch(tagA?: string, tagB?: string): boolean {
 interface DatabaseSchema {
   isInitialized?: boolean;
   isCleanZero?: boolean;
+  pendingDeletedAssignmentIds?: string[];
+  pendingDeletedProjectIds?: string[];
+  pendingDeletedExecutionIds?: string[];
+  pendingDeletedApprovalIds?: string[];
+  pendingDeletedTwrIds?: string[];
+  pendingDeletedSubmissionIds?: string[];
+  pendingDeletedNotificationIds?: string[];
+  pendingUpsertAssignmentIds?: string[];
   users: User[];
   userCredentials: Record<string, string>; // userId -> password_hash
   activeSessions?: Record<string, { userId: string; createdAt: number }>;
@@ -65,6 +81,9 @@ interface DatabaseSchema {
   assignments: TaskAssignment[];
   executions: TestExecution[];
   approvals: AdminApproval[];
+  twrDocuments?: TWRDocument[];
+  testSubmissions?: TestSubmissionRevision[];
+  equipmentHistory?: EquipmentHistoryEntry[];
   notifications: NotificationItem[];
   auditLog: AuditLogEntry[];
 }
@@ -76,6 +95,14 @@ const BACKUP_FILE = path.join(DATA_DIR, 'mep_database.json.bak');
 class DatabaseService {
   private db: DatabaseSchema = {
     isInitialized: true,
+    pendingDeletedAssignmentIds: [],
+    pendingDeletedProjectIds: [],
+    pendingDeletedExecutionIds: [],
+    pendingDeletedApprovalIds: [],
+    pendingDeletedTwrIds: [],
+    pendingDeletedSubmissionIds: [],
+    pendingDeletedNotificationIds: [],
+    pendingUpsertAssignmentIds: [],
     users: [],
     userCredentials: {},
     activeSessions: {},
@@ -88,6 +115,9 @@ class DatabaseService {
     assignments: [],
     executions: [],
     approvals: [],
+    twrDocuments: [],
+    testSubmissions: [],
+    equipmentHistory: [],
     notifications: [],
     auditLog: [],
   };
@@ -141,30 +171,78 @@ class DatabaseService {
         console.warn('[DB] Notice loading from Cloud Firestore:', firestoreErr);
       }
 
-      // Single Source of Truth: When Cloud Firestore is active, it is the sole authoritative record
+      // Single Source of Truth with Durable Tombstone Reconciliation:
+      // Respect local pending deletions/upserts that have not yet been flushed to Cloud Firestore
       if (firestoreData) {
+        const deletedProjSet = new Set(localData?.pendingDeletedProjectIds || []);
+        const deletedAsgSet = new Set(localData?.pendingDeletedAssignmentIds || []);
+        const deletedExecSet = new Set(localData?.pendingDeletedExecutionIds || []);
+        const deletedApprSet = new Set(localData?.pendingDeletedApprovalIds || []);
+        const deletedTwrSet = new Set(localData?.pendingDeletedTwrIds || []);
+        const deletedSubSet = new Set(localData?.pendingDeletedSubmissionIds || []);
+        const deletedNotifSet = new Set(localData?.pendingDeletedNotificationIds || []);
+        const upsertAsgSet = new Set(localData?.pendingUpsertAssignmentIds || []);
+
+        const filteredProjects = (firestoreData.projects || []).filter((p) => !deletedProjSet.has(p.id));
+        const filteredBuildings = (firestoreData.buildings || []).filter((b) => !deletedProjSet.has(b.projectId));
+        const filteredEquipment = (firestoreData.equipment || []).filter((e) => !deletedProjSet.has(e.projectId));
+        const filteredCas = (firestoreData.casActivities || []).filter((c) => !deletedProjSet.has(c.projectId));
+
+        // Merge assignments: start from Firestore minus deleted tombstones, then apply pending local upserts
+        const asgMap = new Map<string, TaskAssignment>();
+        for (const a of firestoreData.assignments || []) {
+          if (!deletedAsgSet.has(a.id) && !deletedProjSet.has(a.projectId)) {
+            asgMap.set(a.id, a);
+          }
+        }
+        for (const localAsg of localData?.assignments || []) {
+          if (upsertAsgSet.has(localAsg.id) && !deletedAsgSet.has(localAsg.id) && !deletedProjSet.has(localAsg.projectId)) {
+            asgMap.set(localAsg.id, localAsg);
+          }
+        }
+        const mergedAssignments = Array.from(asgMap.values());
+
         this.db = {
           isInitialized: true,
+          pendingDeletedAssignmentIds: Array.from(deletedAsgSet),
+          pendingDeletedProjectIds: Array.from(deletedProjSet),
+          pendingDeletedExecutionIds: Array.from(deletedExecSet),
+          pendingDeletedApprovalIds: Array.from(deletedApprSet),
+          pendingDeletedTwrIds: Array.from(deletedTwrSet),
+          pendingDeletedSubmissionIds: Array.from(deletedSubSet),
+          pendingDeletedNotificationIds: Array.from(deletedNotifSet),
+          pendingUpsertAssignmentIds: Array.from(upsertAsgSet).filter((id) => !deletedAsgSet.has(id)),
           users: firestoreData.users && firestoreData.users.length > 0 ? firestoreData.users : (localData?.users || []),
           userCredentials: { ...(localData?.userCredentials || {}), ...(firestoreData.userCredentials || {}) },
           userSettings: { ...(localData?.userSettings || {}), ...(firestoreData.userSettings || {}) },
           systemSettings: firestoreData.systemSettings || localData?.systemSettings,
           activeSessions: { ...(localData?.activeSessions || {}), ...(firestoreData.activeSessions || {}) },
-          projects: firestoreData.projects || [],
-          buildings: firestoreData.buildings || [],
-          equipment: firestoreData.equipment || [],
-          casActivities: firestoreData.casActivities || [],
+          projects: filteredProjects,
+          buildings: filteredBuildings,
+          equipment: filteredEquipment,
+          casActivities: filteredCas,
           checklists: (firestoreData.checklists && firestoreData.checklists.length > 0) ? firestoreData.checklists : (localData?.checklists || []),
-          // Authoritative assignments from Firestore: never resurrect deleted tasks from stale disk data
-          assignments: firestoreData.assignments || [],
-          executions: firestoreData.executions || [],
-          approvals: firestoreData.approvals || [],
-          notifications: firestoreData.notifications || [],
+          assignments: mergedAssignments,
+          executions: (firestoreData.executions || []).filter(
+            (e) => !deletedExecSet.has(e.id) && !deletedAsgSet.has(e.assignmentId)
+          ),
+          approvals: (firestoreData.approvals || []).filter(
+            (ap) => !deletedApprSet.has(ap.id) && !deletedAsgSet.has(ap.assignmentId)
+          ),
+          twrDocuments: (firestoreData.twrDocuments || []).filter(
+            (t) => !deletedTwrSet.has(t.id) && !deletedAsgSet.has(t.assignmentId) && !deletedProjSet.has(t.projectId)
+          ),
+          testSubmissions: (firestoreData.testSubmissions || []).filter(
+            (s) => !deletedSubSet.has(s.id) && !deletedAsgSet.has(s.assignmentId) && !deletedProjSet.has(s.projectId)
+          ),
+          equipmentHistory: (firestoreData.equipmentHistory || []).filter((h) => !deletedProjSet.has(h.projectId)),
+          notifications: (firestoreData.notifications || []).filter(
+            (n) => !deletedNotifSet.has(n.id) && (!n.assignmentId || !deletedAsgSet.has(n.assignmentId))
+          ),
           auditLog: firestoreData.auditLog || [],
         };
         loaded = true;
-        console.log(`[DB] Successfully loaded authoritative state from Cloud Firestore: ${this.db.users.length} users, ${this.db.projects.length} projects, ${this.db.assignments.length} assignments, ${this.db.equipment.length} equipment, ${this.db.casActivities.length} CAS activities.`);
-        // Immediately overwrite local disk backup so stale records (deleted tasks) never persist on disk
+        console.log(`[DB] Successfully loaded authoritative state from Cloud Firestore (with ${deletedAsgSet.size} delete tombstones): ${this.db.users.length} users, ${this.db.projects.length} projects, ${this.db.assignments.length} assignments, ${this.db.equipment.length} equipment, ${this.db.casActivities.length} CAS activities.`);
         this.persistLocalOnly();
       } else if (localData) {
         // Fallback to local disk ONLY when Cloud Firestore is offline or completely uninitialized
@@ -183,6 +261,9 @@ class DatabaseService {
           assignments: localData.assignments || [],
           executions: localData.executions || [],
           approvals: localData.approvals || [],
+          twrDocuments: localData.twrDocuments || [],
+          testSubmissions: localData.testSubmissions || [],
+          equipmentHistory: localData.equipmentHistory || [],
           notifications: localData.notifications || [],
           auditLog: localData.auditLog || [],
         };
@@ -204,6 +285,9 @@ class DatabaseService {
       if (!this.db.assignments) this.db.assignments = [];
       if (!this.db.executions) this.db.executions = [];
       if (!this.db.approvals) this.db.approvals = [];
+      if (!this.db.twrDocuments) this.db.twrDocuments = [];
+      if (!this.db.testSubmissions) this.db.testSubmissions = [];
+      if (!this.db.equipmentHistory) this.db.equipmentHistory = [];
       if (!this.db.notifications) this.db.notifications = [];
       if (!this.db.auditLog) this.db.auditLog = [];
       if (!this.db.userSettings) this.db.userSettings = {};
@@ -237,8 +321,129 @@ class DatabaseService {
       for (const [token, session] of Object.entries(this.db.activeSessions || {})) {
         this.activeSessions.set(token, session);
       }
+
+      // Attempt background reconciliation of any pending deletions/upserts to Firestore (non-blocking)
+      this.reconcilePendingFirestoreMutations().catch(() => {});
     } catch (err) {
       console.error('[DB] Critical error in database init:', err);
+    }
+  }
+
+  private addPendingId(
+    key:
+      | 'pendingDeletedAssignmentIds'
+      | 'pendingDeletedProjectIds'
+      | 'pendingDeletedExecutionIds'
+      | 'pendingDeletedApprovalIds'
+      | 'pendingDeletedTwrIds'
+      | 'pendingDeletedSubmissionIds'
+      | 'pendingDeletedNotificationIds'
+      | 'pendingUpsertAssignmentIds',
+    id: string
+  ) {
+    if (!id) return;
+    if (!this.db[key]) this.db[key] = [];
+    if (!this.db[key]!.includes(id)) {
+      this.db[key]!.push(id);
+    }
+  }
+
+  private removePendingId(
+    key:
+      | 'pendingDeletedAssignmentIds'
+      | 'pendingDeletedProjectIds'
+      | 'pendingDeletedExecutionIds'
+      | 'pendingDeletedApprovalIds'
+      | 'pendingDeletedTwrIds'
+      | 'pendingDeletedSubmissionIds'
+      | 'pendingDeletedNotificationIds'
+      | 'pendingUpsertAssignmentIds',
+    id: string
+  ) {
+    if (!id || !this.db[key]) return;
+    this.db[key] = this.db[key]!.filter((item) => item !== id);
+  }
+
+  private async syncAssignmentToFirestore(asg: TaskAssignment): Promise<void> {
+    this.removePendingId('pendingDeletedAssignmentIds', asg.id);
+    this.addPendingId('pendingUpsertAssignmentIds', asg.id);
+    this.persistLocalOnly();
+    const ok = await firestoreService.saveAssignment(asg).catch(() => false);
+    if (ok) {
+      this.removePendingId('pendingUpsertAssignmentIds', asg.id);
+      this.persistLocalOnly();
+    }
+  }
+
+  public async reconcilePendingFirestoreMutations(): Promise<void> {
+    if (firestoreService.isWriteQuotaPaused()) return;
+    let changed = false;
+
+    for (const id of [...(this.db.pendingDeletedAssignmentIds || [])]) {
+      if (firestoreService.isWriteQuotaPaused()) break;
+      if (await firestoreService.deleteAssignment(id)) {
+        this.removePendingId('pendingDeletedAssignmentIds', id);
+        changed = true;
+      }
+    }
+    for (const id of [...(this.db.pendingDeletedProjectIds || [])]) {
+      if (firestoreService.isWriteQuotaPaused()) break;
+      if (await firestoreService.deleteProject(id)) {
+        this.removePendingId('pendingDeletedProjectIds', id);
+        changed = true;
+      }
+    }
+    for (const id of [...(this.db.pendingDeletedExecutionIds || [])]) {
+      if (firestoreService.isWriteQuotaPaused()) break;
+      if (await firestoreService.deleteExecution(id)) {
+        this.removePendingId('pendingDeletedExecutionIds', id);
+        changed = true;
+      }
+    }
+    for (const id of [...(this.db.pendingDeletedApprovalIds || [])]) {
+      if (firestoreService.isWriteQuotaPaused()) break;
+      if (await firestoreService.deleteApproval(id)) {
+        this.removePendingId('pendingDeletedApprovalIds', id);
+        changed = true;
+      }
+    }
+    for (const id of [...(this.db.pendingDeletedTwrIds || [])]) {
+      if (firestoreService.isWriteQuotaPaused()) break;
+      if (await firestoreService.deleteTWRDocument(id)) {
+        this.removePendingId('pendingDeletedTwrIds', id);
+        changed = true;
+      }
+    }
+    for (const id of [...(this.db.pendingDeletedSubmissionIds || [])]) {
+      if (firestoreService.isWriteQuotaPaused()) break;
+      if (await firestoreService.deleteTestSubmission(id)) {
+        this.removePendingId('pendingDeletedSubmissionIds', id);
+        changed = true;
+      }
+    }
+    for (const id of [...(this.db.pendingDeletedNotificationIds || [])]) {
+      if (firestoreService.isWriteQuotaPaused()) break;
+      if (await firestoreService.deleteNotification(id)) {
+        this.removePendingId('pendingDeletedNotificationIds', id);
+        changed = true;
+      }
+    }
+    for (const id of [...(this.db.pendingUpsertAssignmentIds || [])]) {
+      if (firestoreService.isWriteQuotaPaused()) break;
+      const asg = this.db.assignments.find((a) => a.id === id);
+      if (!asg) {
+        this.removePendingId('pendingUpsertAssignmentIds', id);
+        changed = true;
+        continue;
+      }
+      if (await firestoreService.saveAssignment(asg)) {
+        this.removePendingId('pendingUpsertAssignmentIds', id);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.persistLocalOnly();
     }
   }
 
@@ -369,11 +574,7 @@ class DatabaseService {
       console.log(`[DB] Deduplicated equipment list: removed ${this.db.equipment.length - cleaned.length} duplicate items (now ${cleaned.length} unique units).`);
       this.db.equipment = cleaned;
       this.persist();
-      try {
-        await firestoreService.saveEquipmentChunks(this.db.equipment);
-      } catch (err) {
-        console.error('[Firestore] Error saving deduplicated equipment chunks:', err);
-      }
+      firestoreService.saveEquipmentChunks(this.db.equipment).catch(() => {});
     }
   }
 
@@ -415,10 +616,8 @@ class DatabaseService {
     this.db.casActivities = cleaned;
     if (isDifferent) {
       this.persist();
-      try {
-        await firestoreService.saveCASChunks(this.db.casActivities);
-      } catch (err) {
-        console.error('[Firestore] Error saving deduplicated CAS chunks:', err);
+      if (cleaned.length !== this.db.casActivities.length) {
+        firestoreService.saveCASChunks(this.db.casActivities).catch(() => {});
       }
     }
   }
@@ -519,7 +718,7 @@ class DatabaseService {
             ['Assigned', 'Accepted'].includes(a.status)
           );
 
-          const oldStatus = eq.atpStatusMap[p];
+          const oldStatus = eq.atpStatusMap[p] || 'Planned';
           if (isPassed) {
             eq.atpStatusMap[p] = 'Passed';
             passedCount++;
@@ -559,14 +758,6 @@ class DatabaseService {
 
     if (changed) {
       this.persist();
-      try {
-        await firestoreService.saveEquipmentChunks(this.db.equipment);
-        if (casChanged) {
-          await firestoreService.saveCASChunks(this.db.casActivities);
-        }
-      } catch (err) {
-        console.error('[Firestore] Error saving sanitized chunks:', err);
-      }
     }
   }
 
@@ -1325,6 +1516,46 @@ class DatabaseService {
       };
     });
 
+    // Compute unique-equipment two-stage commissioning workflow breakdown (prevents double-counting)
+    const projectEquipment = this.getEquipment({ projectId: targetProj });
+    const latestTwrDocs = (this.db.twrDocuments || []).filter(
+      (t) => t.projectId === targetProj && t.isLatestRevision !== false
+    );
+
+    const workflowBreakdown = {
+      totalEquipment: projectEquipment.length,
+      internalAssigned: projectEquipment.filter((e) => e.internalTestStatus === 'Assigned').length,
+      internalInProgress: projectEquipment.filter((e) => e.internalTestStatus === 'In Progress').length,
+      internalPendingReview: projectEquipment.filter((e) => e.internalTestStatus === 'Submitted for Internal Review').length,
+      internalPassed: projectEquipment.filter((e) => e.internalTestStatus === 'Internal Test — Passed').length,
+      internalFailed: projectEquipment.filter((e) => e.internalTestStatus === 'Internal Test — Failed').length,
+      internalReturnedOrRetest: projectEquipment.filter(
+        (e) => e.internalTestStatus === 'Returned for Correction' || e.internalTestStatus === 'Retest Required'
+      ).length,
+      readyForConsultantInspection: projectEquipment.filter(
+        (e) => e.consultantTestStatus === 'Ready for Inspection — Consultant'
+      ).length,
+      consultantAssigned: projectEquipment.filter((e) => e.consultantTestStatus === 'Assigned').length,
+      consultantInProgress: projectEquipment.filter((e) => e.consultantTestStatus === 'In Progress').length,
+      consultantPendingReview: projectEquipment.filter(
+        (e) => e.consultantTestStatus === 'Submitted for Consultant Review'
+      ).length,
+      consultantPassed: projectEquipment.filter((e) => e.consultantTestStatus === 'Consultant Test — Passed').length,
+      consultantFailed: projectEquipment.filter((e) => e.consultantTestStatus === 'Consultant Test — Failed').length,
+      consultantReturnedOrRetest: projectEquipment.filter(
+        (e) => e.consultantTestStatus === 'Returned for Correction' || e.consultantTestStatus === 'Retest Required'
+      ).length,
+      twrUploadedPendingApproval: latestTwrDocs.filter(
+        (t) =>
+          t.approvalStatus === 'Uploaded — Pending Submission' ||
+          t.approvalStatus === 'Submitted for Consultant Review'
+      ).length,
+      twrApprovedCount: latestTwrDocs.filter((t) => t.approvalStatus === 'Consultant Test — Passed').length,
+      fullyPassedAndClosed: projectEquipment.filter(
+        (e) => e.overallCommissioningStatus === 'Fully Passed & Closed'
+      ).length,
+    };
+
     return {
       totalProjects,
       totalPlannedActivities,
@@ -1341,20 +1572,22 @@ class DatabaseService {
       todayTests,
       overallCompletionPercentage,
       disciplineBreakdown,
+      workflowBreakdown,
     };
   }
 
   // ==========================================
-  // Assignments (with Duplicate Prevention Partial Rule)
+  // Assignments (with Duplicate Prevention Partial Rule & Stage Isolation)
   // ==========================================
   public checkDuplicateActiveAssignment(
     projectId: string,
     equipmentId: string,
     atpCode: ATPCode,
     atpSubType: ATPSubType,
-    casActivityId: string
+    casActivityId: string,
+    testStage: TestStage = 'Internal'
   ): TaskAssignment | null {
-    // Unique partial index on (project, equipment, atp, atp_subtype, cas_activity) for active assignments to stop duplicates
+    // Unique partial index on (project, equipment, atp, atp_subtype, cas_activity, testStage) for active assignments
     const existing = this.db.assignments.find(
       (a) =>
         a.active &&
@@ -1363,6 +1596,7 @@ class DatabaseService {
         a.atpCode === atpCode &&
         a.atpSubType === atpSubType &&
         a.casActivityId === casActivityId &&
+        (a.testStage || 'Internal') === testStage &&
         a.status !== 'Completed–Pass' &&
         a.status !== 'Cancelled'
     );
@@ -1461,19 +1695,50 @@ class DatabaseService {
       ? data.instructions.trim()
       : `Perform ${data.atpCode} field verification and testing for ${equipmentTag} (${equipmentName}) as per commissioning method statements. Verify all checklist inspection points, record measured operational data, and upload clear site test photos.`;
     const casActivityId = data.casActivityId || cas?.id || `cas-${Date.now()}`;
+    const testStage: TestStage = (data as any).testStage === 'Consultant' ? 'Consultant' : 'Internal';
+    const resolvedProjectId = data.projectId || prj?.id || 'prj-01';
 
-    // 1. Check duplicate active assignment
+    // Stage gate validation: Consultant Test cannot be assigned unless Internal Test is Admin Approved Pass
+    let linkedInternalAssignmentId: string | undefined = (data as any).linkedInternalAssignmentId;
+    if (testStage === 'Consultant') {
+      const targetEq = eq || this.db.equipment.find(
+        (e) => e.projectId === resolvedProjectId && tagsMatch(e.tag, equipmentTag)
+      );
+      const eqStatusSnapshot = targetEq
+        ? this.computeEquipmentTwoStageStatus(targetEq)
+        : null;
+      if (!eqStatusSnapshot || eqStatusSnapshot.internalTestStatus !== 'Internal Test — Passed') {
+        throw new Error(
+          `Cannot assign Consultant Test for ${equipmentTag}: Internal Test must first be submitted and Admin-Approved as PASS (equipment must be "Ready for Inspection — Consultant").`
+        );
+      }
+      if (!linkedInternalAssignmentId) {
+        const latestPassedInternal = this.db.assignments
+          .filter(
+            (a) =>
+              (!resolvedProjectId || !a.projectId || a.projectId === resolvedProjectId) &&
+              (a.equipmentId === data.equipmentId || tagsMatch(a.equipmentTag, equipmentTag)) &&
+              (a.testStage || 'Internal') === 'Internal' &&
+              ['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed', 'Completed'].includes(a.status)
+          )
+          .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())[0];
+        linkedInternalAssignmentId = latestPassedInternal?.id;
+      }
+    }
+
+    // 1. Check duplicate active assignment (scoped by testStage)
     const duplicate = this.checkDuplicateActiveAssignment(
-      data.projectId || prj?.id || 'prj-01',
+      resolvedProjectId,
       data.equipmentId,
       data.atpCode,
       data.atpSubType,
-      casActivityId
+      casActivityId,
+      testStage
     );
 
     if (duplicate) {
       throw new Error(
-        `Active assignment already exists for ${equipmentTag} (${data.atpCode}${
+        `Active ${testStage} Test assignment already exists for ${equipmentTag} (${data.atpCode}${
           data.atpSubType ? ' - ' + data.atpSubType : ''
         }) assigned to ${duplicate.assignedToName} (Status: ${duplicate.status}). Duplicate active assignments are blocked.`
       );
@@ -1530,7 +1795,7 @@ class DatabaseService {
     const newAssignment: TaskAssignment = {
       ...data,
       id: `asg-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      projectId: data.projectId || prj?.id || 'prj-01',
+      projectId: resolvedProjectId,
       projectName,
       buildingId: data.buildingId || bld?.id || 'bld-01',
       buildingName,
@@ -1553,7 +1818,10 @@ class DatabaseService {
       durationMinutes: Number(data.durationMinutes) || 120,
       priority: data.priority || 'Medium',
       instructions,
-      taskTitle,
+      taskTitle: (data as any).taskTitle || `${equipmentTag} - ${data.atpCode} [${testStage} Test]`,
+      testStage,
+      linkedInternalAssignmentId,
+      submissionRevisionCount: 0,
       status: 'Assigned',
       active: true,
       createdAt: now,
@@ -1567,36 +1835,53 @@ class DatabaseService {
       cas.status = 'Assigned';
       cas.activeAssignmentId = newAssignment.id;
       firestoreService.saveCASActivity(cas).catch(() => {});
-      firestoreService.saveCASChunks(this.db.casActivities).catch(() => {});
       realtimeHub.broadcast('cas:updated', { cas });
     }
 
-    // Recompute Equipment status and phase progression
+    // Recompute Equipment status and two-stage progression
     this.recomputeEquipmentStatus(newAssignment.equipmentId || newAssignment.equipmentTag, newAssignment.projectId);
+
+    // Record Equipment History Entry
+    this.recordEquipmentHistory({
+      equipmentId: newAssignment.equipmentId,
+      equipmentTag: newAssignment.equipmentTag,
+      projectId: newAssignment.projectId,
+      assignmentId: newAssignment.id,
+      testStage,
+      action: `${testStage} Test Assigned`,
+      previousStatus: testStage === 'Consultant' ? 'Ready for Inspection — Consultant' : 'Not Started',
+      newStatus: 'Assigned',
+      performedByUserId: user.id,
+      performedByName: user.fullName,
+      performedByRole: user.role,
+      remarks: `Assigned ${testStage} Test (${newAssignment.atpCode}) to ${assignedToName} for ${newAssignment.scheduledDate}`,
+    });
 
     // Notify assigned team member with full, explicit instructions
     const notification: NotificationItem = {
       id: `nt-${Date.now()}`,
       userId: data.assignedToUserId,
-      title: `New Task Assigned: ${equipmentTag} (${data.atpCode})`,
-      message: `${user.fullName} assigned you "${taskTitle}". Scheduled for ${data.scheduledDate} at ${data.scheduledTime}. Priority: ${data.priority}.`,
+      title: `New ${testStage} Test Assigned: ${equipmentTag} (${data.atpCode})`,
+      message: `${user.fullName} assigned you "${newAssignment.taskTitle}". Scheduled for ${data.scheduledDate} at ${data.scheduledTime}. Priority: ${data.priority}.`,
       type: 'assignment',
+      assignmentId: newAssignment.id,
       link: '/tasks',
       read: false,
       createdAt: now,
     };
     this.db.notifications.unshift(notification);
+    firestoreService.saveNotification(notification).catch(() => {});
 
     this.logAudit(
       user,
       'CREATE_ASSIGNMENT',
       'TaskAssignment',
       newAssignment.id,
-      `Assigned ${equipmentTag} (${data.atpCode}) to ${assignedToName} with priority ${data.priority}`
+      `Assigned ${testStage} Test for ${equipmentTag} (${data.atpCode}) to ${assignedToName} with priority ${data.priority}`
     );
 
     this.persist();
-    firestoreService.saveAssignment(newAssignment).catch((err) => console.error('[Firestore] Error saving assignment:', err));
+    this.syncAssignmentToFirestore(newAssignment).catch(() => {});
 
     // Broadcast real-time event
     realtimeHub.broadcast('assignment:created', { assignment: newAssignment, notification });
@@ -1705,13 +1990,150 @@ class DatabaseService {
     );
 
     this.persist();
-    firestoreService.saveAssignment(asg).catch((err) => console.error('[Firestore] Error updating assignment:', err));
+    this.syncAssignmentToFirestore(asg).catch(() => {});
 
     // Recompute equipment status and phase progression
     this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
 
     realtimeHub.broadcast('assignment:updated', { assignment: asg });
     return asg;
+  }
+
+  public computeEquipmentTwoStageStatus(eq: EquipmentItem): {
+    internalTestStatus: InternalTestStatus;
+    consultantTestStatus: ConsultantTestStatus;
+    overallCommissioningStatus: OverallEquipmentStatus;
+    latestTwrDocumentId?: string;
+    latestTwrFileName?: string;
+    latestTwrRevision?: number;
+  } {
+    const eqTag = (eq.tag || '').trim().toUpperCase();
+    const eqAssignments = this.db.assignments
+      .filter(
+        (a) =>
+          (!eq.projectId || !a.projectId || a.projectId === eq.projectId) &&
+          (a.equipmentId === eq.id || (a.equipmentTag || '').trim().toUpperCase() === eqTag) &&
+          a.status !== 'Cancelled'
+      )
+      .sort((a, b) => new Date(b.updatedAt || b.createdAt).getTime() - new Date(a.updatedAt || a.createdAt).getTime());
+
+    const internalAsgs = eqAssignments.filter((a) => (a.testStage || 'Internal') === 'Internal');
+    const consultantAsgs = eqAssignments.filter((a) => a.testStage === 'Consultant');
+
+    const isPassStatus = (s: string) =>
+      ['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed', 'Completed'].includes(s);
+
+    let internalTestStatus: InternalTestStatus = 'Not Started';
+    if (internalAsgs.length > 0) {
+      const activeInternal = internalAsgs.filter((a) => a.active !== false);
+      const hasSubmitted = activeInternal.some((a) => a.status === 'Submitted for Review');
+      const hasReturned = activeInternal.some((a) => a.status === 'Returned for Correction');
+      const hasRetestInProgress = activeInternal.some((a) => a.status === 'Retest In Progress');
+      const hasInProgress = activeInternal.some((a) => a.status === 'In Progress');
+      const hasAssigned = activeInternal.some(
+        (a) => a.status === 'Assigned' || a.status === 'Accepted' || a.status === 'Rescheduled'
+      );
+      const hasAnyPassed = internalAsgs.some((a) => isPassStatus(a.status));
+      const latestInternal = internalAsgs[0];
+
+      if (hasSubmitted) {
+        internalTestStatus = 'Submitted for Internal Review';
+      } else if (hasReturned) {
+        internalTestStatus = 'Returned for Correction';
+      } else if (hasRetestInProgress) {
+        internalTestStatus = 'Retest Required';
+      } else if (hasInProgress) {
+        internalTestStatus = 'In Progress';
+      } else if (hasAssigned) {
+        internalTestStatus = 'Assigned';
+      } else if (hasAnyPassed || (latestInternal && isPassStatus(latestInternal.status))) {
+        internalTestStatus = 'Internal Test — Passed';
+      } else if (latestInternal && latestInternal.status === 'Retest Required') {
+        internalTestStatus = 'Retest Required';
+      } else if (latestInternal && latestInternal.status === 'Failed') {
+        internalTestStatus = 'Internal Test — Failed';
+      } else if (internalAsgs.some((a) => a.status === 'Failed')) {
+        internalTestStatus = 'Internal Test — Failed';
+      }
+    }
+
+    let consultantTestStatus: ConsultantTestStatus = 'Not Ready';
+    if (internalTestStatus === 'Internal Test — Passed') {
+      if (consultantAsgs.length === 0) {
+        consultantTestStatus = 'Ready for Inspection — Consultant';
+      } else {
+        const activeConsultant = consultantAsgs.filter((a) => a.active !== false);
+        const hasSubmitted = activeConsultant.some((a) => a.status === 'Submitted for Review');
+        const hasReturned = activeConsultant.some((a) => a.status === 'Returned for Correction');
+        const hasRetestInProgress = activeConsultant.some((a) => a.status === 'Retest In Progress');
+        const hasInProgress = activeConsultant.some((a) => a.status === 'In Progress');
+        const hasAssigned = activeConsultant.some(
+          (a) => a.status === 'Assigned' || a.status === 'Accepted' || a.status === 'Rescheduled'
+        );
+        const hasAnyPassed = consultantAsgs.some((a) => isPassStatus(a.status));
+        const latestConsultant = consultantAsgs[0];
+
+        if (hasSubmitted) {
+          consultantTestStatus = 'Submitted for Consultant Review';
+        } else if (hasReturned) {
+          consultantTestStatus = 'Returned for Correction';
+        } else if (hasRetestInProgress) {
+          consultantTestStatus = 'Retest Required';
+        } else if (hasInProgress) {
+          consultantTestStatus = 'In Progress';
+        } else if (hasAssigned) {
+          consultantTestStatus = 'Assigned';
+        } else if (hasAnyPassed || (latestConsultant && isPassStatus(latestConsultant.status))) {
+          consultantTestStatus = 'Consultant Test — Passed';
+        } else if (latestConsultant && latestConsultant.status === 'Retest Required') {
+          consultantTestStatus = 'Retest Required';
+        } else if (latestConsultant && latestConsultant.status === 'Failed') {
+          consultantTestStatus = 'Consultant Test — Failed';
+        } else {
+          consultantTestStatus = 'Ready for Inspection — Consultant';
+        }
+      }
+    }
+
+    let overallCommissioningStatus: OverallEquipmentStatus = 'Planned';
+    if (
+      internalTestStatus === 'Internal Test — Passed' &&
+      consultantTestStatus === 'Consultant Test — Passed'
+    ) {
+      overallCommissioningStatus = 'Fully Passed & Closed';
+    } else if (
+      internalTestStatus === 'Internal Test — Failed' ||
+      consultantTestStatus === 'Consultant Test — Failed'
+    ) {
+      overallCommissioningStatus = 'Failed';
+    } else if (
+      consultantAsgs.length > 0 &&
+      internalTestStatus === 'Internal Test — Passed'
+    ) {
+      overallCommissioningStatus = 'Consultant Testing';
+    } else if (consultantTestStatus === 'Ready for Inspection — Consultant') {
+      overallCommissioningStatus = 'Ready for Inspection — Consultant';
+    } else if (internalAsgs.length > 0) {
+      overallCommissioningStatus = 'Internal Testing';
+    }
+
+    const eqTwrs = (this.db.twrDocuments || [])
+      .filter(
+        (t) =>
+          (!eq.projectId || !t.projectId || t.projectId === eq.projectId) &&
+          (t.equipmentId === eq.id || tagsMatch(t.equipmentTag, eq.tag))
+      )
+      .sort((a, b) => (b.revisionNumber || 0) - (a.revisionNumber || 0));
+    const latestTwr = eqTwrs[0];
+
+    return {
+      internalTestStatus,
+      consultantTestStatus,
+      overallCommissioningStatus,
+      latestTwrDocumentId: latestTwr?.id,
+      latestTwrFileName: latestTwr?.originalFileName,
+      latestTwrRevision: latestTwr?.revisionNumber,
+    };
   }
 
   // Recompute equipment status and phase progression strictly based on valid, non-cancelled assignments
@@ -1778,13 +2200,26 @@ class DatabaseService {
     eq.totalPhases = phases.length;
     eq.progressPercent = phases.length > 0 ? Math.round((passedCount / phases.length) * 100) : 0;
 
-    if (Object.values(eq.atpStatusMap).includes('Failed')) {
-      eq.status = 'Failed';
-    } else if (Object.values(eq.atpStatusMap).includes('Testing')) {
-      eq.status = 'Testing';
-    } else if (passedCount > 0 && passedCount === phases.length) {
+    const twoStage = this.computeEquipmentTwoStageStatus(eq);
+    eq.internalTestStatus = twoStage.internalTestStatus;
+    eq.consultantTestStatus = twoStage.consultantTestStatus;
+    eq.overallCommissioningStatus = twoStage.overallCommissioningStatus;
+    eq.latestTwrDocumentId = twoStage.latestTwrDocumentId;
+    eq.latestTwrFileName = twoStage.latestTwrFileName;
+    eq.latestTwrRevision = twoStage.latestTwrRevision;
+
+    // Overall Equipment Status rule:
+    // Equipment CANNOT be marked overall 'Passed' until BOTH Internal Test AND Consultant Test are Admin Approved Pass!
+    if (twoStage.overallCommissioningStatus === 'Fully Passed & Closed') {
       eq.status = 'Passed';
-    } else if (passedCount > 0) {
+    } else if (twoStage.overallCommissioningStatus === 'Failed' || Object.values(eq.atpStatusMap).includes('Failed')) {
+      eq.status = 'Failed';
+    } else if (
+      twoStage.overallCommissioningStatus === 'Ready for Inspection — Consultant' ||
+      twoStage.overallCommissioningStatus === 'Consultant Testing' ||
+      Object.values(eq.atpStatusMap).includes('Testing') ||
+      passedCount > 0
+    ) {
       eq.status = 'Testing';
     } else if (Object.values(eq.atpStatusMap).includes('Assigned')) {
       eq.status = 'Assigned';
@@ -1794,7 +2229,6 @@ class DatabaseService {
 
     this.persist();
     firestoreService.saveEquipment(eq).catch((err) => console.error('[Firestore] Error saving equipment on recompute:', err));
-    firestoreService.saveEquipmentChunks(this.db.equipment).catch((err) => console.error('[Firestore] Error saving equipment chunks on recompute:', err));
     realtimeHub.broadcast('equipment:updated', { equipment: eq });
     return eq;
   }
@@ -1804,31 +2238,34 @@ class DatabaseService {
     if (idx === -1) throw new Error('Assignment not found');
     const asg = this.db.assignments[idx];
 
-    // 1. Remove & delete in Firestore any test executions & approvals for this assignment
+    // Record durable delete tombstone immediately so deleted tasks can never resurrect on reload/restart
+    this.removePendingId('pendingUpsertAssignmentIds', asg.id);
+    this.addPendingId('pendingDeletedAssignmentIds', asg.id);
+
+    // 1. Remove & tombstone any test executions, approvals, submissions, and TWRs for this assignment
     const toDeleteExecutions = this.db.executions.filter(
       (e) => e.assignmentId === asg.id || (tagsMatch(e.equipmentTag, asg.equipmentTag) && !this.db.assignments.some(other => other.id !== asg.id && other.id === e.assignmentId))
     );
     const toDeleteApprovals = this.db.approvals.filter(
       (ap) => ap.assignmentId === asg.id || ap.retestAssignmentId === asg.id
     );
+    const toDeleteSubmissions = (this.db.testSubmissions || []).filter((s) => s.assignmentId === asg.id);
+    const toDeleteTwrs = (this.db.twrDocuments || []).filter((t) => t.assignmentId === asg.id);
+
+    for (const ex of toDeleteExecutions) this.addPendingId('pendingDeletedExecutionIds', ex.id);
+    for (const ap of toDeleteApprovals) this.addPendingId('pendingDeletedApprovalIds', ap.id);
+    for (const sub of toDeleteSubmissions) this.addPendingId('pendingDeletedSubmissionIds', sub.id);
+    for (const twr of toDeleteTwrs) this.addPendingId('pendingDeletedTwrIds', twr.id);
+
     this.db.executions = this.db.executions.filter((e) => !toDeleteExecutions.some(d => d.id === e.id));
     this.db.approvals = this.db.approvals.filter((ap) => !toDeleteApprovals.some(d => d.id === ap.id));
+    this.db.testSubmissions = (this.db.testSubmissions || []).filter((s) => s.assignmentId !== asg.id);
+    this.db.twrDocuments = (this.db.twrDocuments || []).filter((t) => t.assignmentId !== asg.id);
 
-    for (const ex of toDeleteExecutions) {
-      await firestoreService.deleteExecution(ex.id).catch((err) => console.error('[Firestore] Error deleting execution:', err));
-      realtimeHub.broadcast('execution:deleted', { executionId: ex.id });
-    }
-    for (const ap of toDeleteApprovals) {
-      await firestoreService.deleteApproval(ap.id).catch((err) => console.error('[Firestore] Error deleting approval:', err));
-      realtimeHub.broadcast('approval:deleted', { approvalId: ap.id });
-    }
-
-    // 2. Remove & delete any notifications associated with this assignment
+    // 2. Remove & tombstone any notifications associated with this assignment
     const toDeleteNotifications = this.db.notifications.filter((n) => n.assignmentId === asg.id);
+    for (const n of toDeleteNotifications) this.addPendingId('pendingDeletedNotificationIds', n.id);
     this.db.notifications = this.db.notifications.filter((n) => n.assignmentId !== asg.id);
-    for (const n of toDeleteNotifications) {
-      await firestoreService.deleteNotification(n.id).catch(() => {});
-    }
 
     // 3. Remove assignment from database FIRST so remaining calculations are clean
     this.db.assignments.splice(idx, 1);
@@ -1843,7 +2280,7 @@ class DatabaseService {
           (!asg.projectId || !c.projectId || c.projectId === asg.projectId))
     );
 
-    let casUpdated = false;
+    const updatedCasList: CASActivity[] = [];
     for (const cas of affectedCasList) {
       const hasOtherAsg = this.db.assignments.some(
         (other) =>
@@ -1859,18 +2296,27 @@ class DatabaseService {
       if (!hasOtherAsg) {
         cas.status = 'Planned';
         cas.activeAssignmentId = undefined;
-        casUpdated = true;
-        await firestoreService.saveCASActivity(cas).catch(() => {});
-        realtimeHub.broadcast('cas:updated', { cas });
+        updatedCasList.push(cas);
       }
-    }
-
-    if (casUpdated) {
-      await firestoreService.saveCASChunks(this.db.casActivities).catch(() => {});
     }
 
     // 5. Recompute equipment status back to Planned for this phase and overall
     this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
+
+    this.recordEquipmentHistory({
+      equipmentId: asg.equipmentId,
+      equipmentTag: asg.equipmentTag,
+      projectId: asg.projectId,
+      assignmentId: asg.id,
+      testStage: asg.testStage || 'Internal',
+      action: `${asg.testStage || 'Internal'} Test Assignment Removed`,
+      previousStatus: asg.status,
+      newStatus: 'Planned',
+      performedByUserId: adminUser.id,
+      performedByName: adminUser.fullName,
+      performedByRole: adminUser.role,
+      remarks: `Removed assigned ${asg.testStage || 'Internal'} task (${asg.atpCode}) from active workflow.`,
+    });
 
     // Notify technician of task removal
     const notification: NotificationItem = {
@@ -1893,9 +2339,48 @@ class DatabaseService {
       `Removed assigned task ${asg.equipmentTag} (${asg.atpCode}) previously assigned to ${asg.assignedToName}`
     );
 
-    this.persist();
-    await firestoreService.deleteAssignment(asg.id).catch((err) => console.error('[Firestore] Error deleting assignment:', err));
-    await firestoreService.saveEquipmentChunks(this.db.equipment).catch((err) => console.error('[Firestore] Error saving equipment chunks on delete:', err));
+    this.persistLocalOnly();
+
+    // Await Firestore deletions so Cloud Firestore stays consistent before responding;
+    // any op returning false remains in pendingDeleted* until quota resets.
+    if (await firestoreService.deleteAssignment(asg.id)) {
+      this.removePendingId('pendingDeletedAssignmentIds', asg.id);
+    }
+    for (const ex of toDeleteExecutions) {
+      if (await firestoreService.deleteExecution(ex.id)) {
+        this.removePendingId('pendingDeletedExecutionIds', ex.id);
+      }
+      realtimeHub.broadcast('execution:deleted', { executionId: ex.id });
+    }
+    for (const ap of toDeleteApprovals) {
+      if (await firestoreService.deleteApproval(ap.id)) {
+        this.removePendingId('pendingDeletedApprovalIds', ap.id);
+      }
+      realtimeHub.broadcast('approval:deleted', { approvalId: ap.id });
+    }
+    for (const sub of toDeleteSubmissions) {
+      if (await firestoreService.deleteTestSubmission(sub.id)) {
+        this.removePendingId('pendingDeletedSubmissionIds', sub.id);
+      }
+    }
+    for (const twr of toDeleteTwrs) {
+      if (await firestoreService.deleteTWRDocument(twr.id)) {
+        this.removePendingId('pendingDeletedTwrIds', twr.id);
+      }
+      await twrStorageService.deleteTWRBinary(twr.id).catch(() => {});
+    }
+    for (const n of toDeleteNotifications) {
+      if (await firestoreService.deleteNotification(n.id)) {
+        this.removePendingId('pendingDeletedNotificationIds', n.id);
+      }
+    }
+    for (const cas of updatedCasList) {
+      await firestoreService.saveCASActivity(cas).catch(() => false);
+      realtimeHub.broadcast('cas:updated', { cas });
+    }
+    firestoreService.saveNotification(notification).catch(() => false);
+
+    this.persistLocalOnly();
 
     // Broadcast real-time event
     realtimeHub.broadcast('assignment:deleted', { assignmentId: asg.id, assignedToUserId: asg.assignedToUserId });
@@ -1970,7 +2455,7 @@ class DatabaseService {
 
     this.logAudit(user, 'ACCEPT_ASSIGNMENT', 'TaskAssignment', asg.id, `Accepted task ${asg.equipmentTag}`);
     this.persist();
-    firestoreService.saveAssignment(asg).catch((err) => console.error('[Firestore] Error saving accepted task:', err));
+    this.syncAssignmentToFirestore(asg).catch(() => {});
 
     realtimeHub.broadcast('assignment:updated', { assignment: asg });
     return asg;
@@ -1984,6 +2469,8 @@ class DatabaseService {
       throw new Error('Unauthorized to start this test');
     }
 
+    const stage: TestStage = asg.testStage || 'Internal';
+    const prevStatus = asg.status;
     const now = new Date().toISOString();
     asg.status = 'In Progress';
     asg.updatedAt = now;
@@ -2011,14 +2498,35 @@ class DatabaseService {
         proposedResult: 'Pass',
         photos: [],
         documents: [],
+        testStage: stage,
+        testDate: now.split('T')[0],
+        testTime: now.slice(11, 16),
       };
       this.db.executions.push(exec);
     }
 
-    this.logAudit(user, 'START_TEST', 'TestExecution', exec.id, `Started testing ${asg.equipmentTag} (${asg.atpCode})`);
+    this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
+    if (prevStatus !== 'In Progress') {
+      this.recordEquipmentHistory({
+        equipmentId: asg.equipmentId,
+        equipmentTag: asg.equipmentTag,
+        projectId: asg.projectId,
+        assignmentId: asg.id,
+        testStage: stage,
+        action: `${stage} Test Started`,
+        previousStatus: prevStatus,
+        newStatus: 'In Progress',
+        performedByUserId: user.id,
+        performedByName: user.fullName,
+        performedByRole: user.role,
+        remarks: `Field execution started by ${user.fullName}`,
+      });
+    }
+
+    this.logAudit(user, 'START_TEST', 'TestExecution', exec.id, `Started ${stage} testing ${asg.equipmentTag} (${asg.atpCode})`);
     this.persist();
     firestoreService.saveExecution(exec).catch((err) => console.error('[Firestore] Error saving execution:', err));
-    firestoreService.saveAssignment(asg).catch((err) => console.error('[Firestore] Error saving task status:', err));
+    this.syncAssignmentToFirestore(asg).catch(() => {});
 
     realtimeHub.broadcast('execution:started', { assignment: asg, execution: exec });
     return { assignment: asg, execution: exec };
@@ -2036,8 +2544,11 @@ class DatabaseService {
       documents: any[];
       complianceStatus?: 'Complied' | 'Pending';
       complianceNotes?: string;
+      testDate?: string;
+      testTime?: string;
+      twrDocumentId?: string;
     }
-  ): { assignment: TaskAssignment; execution: TestExecution } {
+  ): { assignment: TaskAssignment; execution: TestExecution; submissionRevision: TestSubmissionRevision } {
     const asg = this.db.assignments.find((a) => a.id === assignmentId);
     if (!asg) throw new Error('Assignment not found');
 
@@ -2045,13 +2556,55 @@ class DatabaseService {
       throw new Error('Unauthorized');
     }
 
+    const stage: TestStage = asg.testStage || 'Internal';
+
     // STRICT VALIDATION: Minimum 3 live site photos required by MEP commissioning spec!
     if (!data.photos || data.photos.length < 3) {
       throw new Error('Minimum of 3 site photos are required for submission as official commissioning evidence.');
     }
 
+    const eqOnSubmit = this.db.equipment.find(
+      (e) => (e.id === asg.equipmentId || tagsMatch(e.tag, asg.equipmentTag)) && (!asg.projectId || e.projectId === asg.projectId)
+    );
+
+    // Stage 2 Gate & Mandatory TWR Validation for Consultant Test
+    let linkedTwr: TWRDocument | undefined;
+    if (stage === 'Consultant') {
+      if (eqOnSubmit) {
+        const twoStage = this.computeEquipmentTwoStageStatus(eqOnSubmit);
+        if (twoStage.internalTestStatus !== 'Internal Test — Passed') {
+          throw new Error('Cannot submit Consultant Test: Internal Test must be Admin Approved as PASS first.');
+        }
+      }
+
+      const candidateTwrId = data.twrDocumentId || asg.latestTwrDocumentId;
+      linkedTwr = (this.db.twrDocuments || [])
+        .filter(
+          (t) =>
+            (candidateTwrId && t.id === candidateTwrId) ||
+            t.assignmentId === asg.id ||
+            (t.equipmentId === asg.equipmentId && t.isLatestRevision)
+        )
+        .sort((a, b) => (b.revisionNumber || 0) - (a.revisionNumber || 0))[0];
+
+      if (data.proposedResult === 'Pass' && !linkedTwr) {
+        throw new Error(
+          'TWR — Consultant Test document upload is mandatory before submitting a Consultant Test as Pass.'
+        );
+      }
+    }
+
     const now = new Date().toISOString();
-    const isResubmission = asg.status === 'Returned for Correction' || !!asg.adminComment;
+    const testDate = data.testDate || now.split('T')[0];
+    const testTime = data.testTime || now.slice(11, 16);
+    const isResubmission =
+      asg.status === 'Returned for Correction' ||
+      asg.status === 'Retest In Progress' ||
+      asg.status === 'Retest Required' ||
+      !!asg.adminComment;
+
+    const existingSubs = (this.db.testSubmissions || []).filter((s) => s.assignmentId === asg.id);
+    const nextRevisionNumber = existingSubs.length + 1;
 
     let exec = this.db.executions.find((e) => e.assignmentId === assignmentId);
     if (!exec) {
@@ -2070,6 +2623,11 @@ class DatabaseService {
         proposedResult: data.proposedResult,
         photos: data.photos,
         documents: data.documents,
+        testStage: stage,
+        testDate,
+        testTime,
+        twrDocumentId: linkedTwr?.id,
+        submissionRevisionNumber: nextRevisionNumber,
         submittedAt: now,
       };
       this.db.executions.push(exec);
@@ -2080,6 +2638,11 @@ class DatabaseService {
       exec.proposedResult = data.proposedResult;
       exec.photos = data.photos;
       exec.documents = data.documents;
+      exec.testStage = stage;
+      exec.testDate = testDate;
+      exec.testTime = testTime;
+      exec.twrDocumentId = linkedTwr?.id || exec.twrDocumentId;
+      exec.submissionRevisionNumber = nextRevisionNumber;
       exec.completedAt = now;
       exec.submittedAt = now;
       exec.status = 'Submitted';
@@ -2094,8 +2657,48 @@ class DatabaseService {
       if (data.complianceNotes) exec.complianceNotes = data.complianceNotes;
     }
 
-    // Set assignment status to "Submitted for Review"
+    // Create immutable revision snapshot (never overwrites previous submission records)
+    const submissionRevision: TestSubmissionRevision = {
+      id: `sub-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      testStage: stage,
+      revisionNumber: nextRevisionNumber,
+      assignmentId: asg.id,
+      executionId: exec.id,
+      equipmentId: asg.equipmentId,
+      equipmentTag: asg.equipmentTag,
+      projectId: asg.projectId,
+      submittedByUserId: user.id,
+      submittedByName: user.fullName,
+      submittedAt: now,
+      testDate,
+      testTime,
+      proposedResult: data.proposedResult,
+      remarks: data.generalRemarks || '',
+      measurementsSummary: data.measurementsSummary,
+      checklistResponses: data.checklistResponses || [],
+      photos: data.photos || [],
+      documents: data.documents || [],
+      twrDocumentId: linkedTwr?.id,
+      twrFileName: linkedTwr?.originalFileName,
+      twrRevisionNumber: linkedTwr?.revisionNumber,
+      approvalStatus: 'Pending Review',
+    };
+    if (!this.db.testSubmissions) this.db.testSubmissions = [];
+    this.db.testSubmissions.push(submissionRevision);
+    firestoreService.saveTestSubmission(submissionRevision).catch(() => {});
+
+    // Update TWR document status to Submitted for Consultant Review
+    if (linkedTwr) {
+      linkedTwr.consultantTestRecordId = exec.id;
+      linkedTwr.approvalStatus = 'Submitted for Consultant Review';
+      asg.latestTwrDocumentId = linkedTwr.id;
+      firestoreService.saveTWRDocument(linkedTwr).catch(() => {});
+      realtimeHub.broadcast('twr:updated', { twr: linkedTwr });
+    }
+
+    const prevStatus = asg.status;
     asg.status = 'Submitted for Review';
+    asg.submissionRevisionCount = nextRevisionNumber;
     asg.updatedAt = now;
 
     // Update CAS Activity status
@@ -2105,29 +2708,40 @@ class DatabaseService {
       firestoreService.saveCASActivity(cas).catch((err) => console.error('[Firestore] Error saving CAS on submit:', err));
     }
 
-    const eqOnSubmit = this.db.equipment.find(
-      (e) => (e.id === asg.equipmentId || tagsMatch(e.tag, asg.equipmentTag)) && (!asg.projectId || e.projectId === asg.projectId)
-    );
-    if (eqOnSubmit) {
-      eqOnSubmit.status = 'Testing';
-      eqOnSubmit.atpStatusMap = eqOnSubmit.atpStatusMap || {};
-      eqOnSubmit.atpStatusMap[asg.atpCode] = 'Testing';
-      firestoreService.saveEquipment(eqOnSubmit).catch((err) => console.error('[Firestore] Error saving equipment on submit:', err));
-      realtimeHub.broadcast('equipment:updated', { equipment: eqOnSubmit });
-    }
+    this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
+
+    this.recordEquipmentHistory({
+      equipmentId: asg.equipmentId,
+      equipmentTag: asg.equipmentTag,
+      projectId: asg.projectId,
+      assignmentId: asg.id,
+      testStage: stage,
+      action: isResubmission ? `${stage} Test Resubmitted (Rev ${nextRevisionNumber})` : `${stage} Test Submitted`,
+      previousStatus: prevStatus,
+      newStatus: stage === 'Consultant' ? 'Submitted for Consultant Review' : 'Submitted for Internal Review',
+      performedByUserId: user.id,
+      performedByName: user.fullName,
+      performedByRole: user.role,
+      remarks: `${data.proposedResult}: ${data.generalRemarks || 'Submitted for Admin review'}`,
+      twrDocumentId: linkedTwr?.id,
+      twrFileName: linkedTwr?.originalFileName,
+      twrRevisionNumber: linkedTwr?.revisionNumber,
+      attachmentCount: (data.photos?.length || 0) + (data.documents?.length || 0) + (linkedTwr ? 1 : 0),
+    });
 
     // Notify Administrator immediately
+    const stageReviewLabel = stage === 'Consultant' ? 'Consultant Review' : 'Internal Review';
     if (isResubmission) {
       this.notifyAdmin(
-        'Correction Resubmitted for Approval',
-        `${user.fullName} completed corrections (Status: Complied) for ${asg.equipmentTag} (${asg.atpCode}). Evidence and checklist resubmitted for official approval.`,
+        `${stage} Correction Resubmitted for ${stageReviewLabel}`,
+        `${user.fullName} completed corrections (Rev ${nextRevisionNumber}) for ${asg.equipmentTag} (${asg.atpCode}). Proposed Result: ${data.proposedResult}.`,
         'submission',
         asg.id
       );
     } else {
       this.notifyAdmin(
-        'New Test Submitted for Review',
-        `${user.fullName} submitted test evidence for ${asg.equipmentTag} (${asg.atpCode}) with ${data.photos.length} photos. Proposed Result: ${data.proposedResult}.`,
+        `New ${stage} Test Submitted for ${stageReviewLabel}`,
+        `${user.fullName} submitted ${stage} Test evidence for ${asg.equipmentTag} (${asg.atpCode}) with ${data.photos.length} photos${linkedTwr ? ` and TWR (${linkedTwr.originalFileName})` : ''}. Proposed Result: ${data.proposedResult}.`,
         'submission',
         asg.id
       );
@@ -2138,29 +2752,30 @@ class DatabaseService {
       'SUBMIT_TEST',
       'TestExecution',
       exec.id,
-      `Submitted ${asg.equipmentTag} (${asg.atpCode}) with ${data.photos.length} photos. Proposed: ${data.proposedResult}`
+      `Submitted ${stage} Test ${asg.equipmentTag} (${asg.atpCode}) Rev ${nextRevisionNumber} with ${data.photos.length} photos. Proposed: ${data.proposedResult}`
     );
 
     this.persist();
     firestoreService.saveExecution(exec).catch((err) => console.error('[Firestore] Error saving submitted execution:', err));
-    firestoreService.saveAssignment(asg).catch((err) => console.error('[Firestore] Error saving submitted assignment:', err));
+    this.syncAssignmentToFirestore(asg).catch(() => {});
 
-    realtimeHub.broadcast('execution:submitted', { assignment: asg, execution: exec });
-    return { assignment: asg, execution: exec };
+    realtimeHub.broadcast('execution:submitted', { assignment: asg, execution: exec, submissionRevision });
+    return { assignment: asg, execution: exec, submissionRevision };
   }
 
   // ==========================================
-  // Admin Approval Decisions (4 Choices)
+  // Admin Approval Decisions (5 Choices across Internal & Consultant Stages)
   // 1. Approve–Pass
-  // 2. Approve–Fail (with failure description, corrective action, optional retest)
-  // 3. Reschedule
-  // 4. Return for Correction
+  // 2. Approve–Fail
+  // 3. Return for Correction
+  // 4. Request Retest
+  // 5. Reschedule
   // ==========================================
   public decideApproval(
     adminUser: User,
     data: {
       assignmentId: string;
-      decision: 'Approve–Pass' | 'Approve–Fail' | 'Reschedule' | 'Return for Correction';
+      decision: 'Approve–Pass' | 'Approve–Fail' | 'Reschedule' | 'Return for Correction' | 'Request Retest';
       remarks: string;
       failureReason?: string;
       correctiveAction?: string;
@@ -2176,9 +2791,27 @@ class DatabaseService {
     const asg = this.db.assignments.find((a) => a.id === data.assignmentId);
     if (!asg) throw new Error('Assignment not found');
 
+    const stage: TestStage = asg.testStage || 'Internal';
     const exec = this.db.executions.find((e) => e.assignmentId === data.assignmentId);
     const cas = this.db.casActivities.find((c) => c.id === asg.casActivityId);
-    const eq = this.db.equipment.find((e) => e.id === asg.equipmentId);
+    const eq = this.db.equipment.find(
+      (e) =>
+        (e.id === asg.equipmentId || tagsMatch(e.tag, asg.equipmentTag)) &&
+        (!asg.projectId || !e.projectId || e.projectId === asg.projectId)
+    );
+
+    // Find linked TWR document (if Consultant Test)
+    let linkedTwr: TWRDocument | undefined;
+    if (stage === 'Consultant') {
+      linkedTwr = (this.db.twrDocuments || [])
+        .filter(
+          (t) =>
+            (asg.latestTwrDocumentId && t.id === asg.latestTwrDocumentId) ||
+            t.assignmentId === asg.id ||
+            (eq && t.equipmentId === eq.id && t.isLatestRevision)
+        )
+        .sort((a, b) => (b.revisionNumber || 0) - (a.revisionNumber || 0))[0];
+    }
 
     const now = new Date().toISOString();
     let retestAssignment: TaskAssignment | undefined;
@@ -2190,13 +2823,22 @@ class DatabaseService {
       equipmentId: asg.equipmentId,
       adminUserId: adminUser.id,
       adminName: adminUser.fullName,
+      testStage: stage,
       decision: data.decision,
       remarks: data.remarks,
       failureReason: data.failureReason,
       correctiveAction: data.correctiveAction,
       newScheduledDate: data.newScheduledDate,
+      twrDocumentId: linkedTwr?.id,
       approvedAt: now,
     };
+
+    // Locate latest pending TestSubmissionRevision for this assignment
+    const latestSub = (this.db.testSubmissions || [])
+      .filter((s) => s.assignmentId === asg.id)
+      .sort((a, b) => b.revisionNumber - a.revisionNumber)[0];
+
+    const prevStatus = asg.status;
 
     if (data.decision === 'Approve–Pass') {
       if (asg.status === 'Returned for Correction') {
@@ -2204,6 +2846,17 @@ class DatabaseService {
       }
       if (['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed'].includes(asg.status)) {
         throw new Error('This task has already been officially approved as PASS and completed. It cannot be approved again.');
+      }
+      if (stage === 'Consultant') {
+        if (eq) {
+          const snapshot = this.computeEquipmentTwoStageStatus(eq);
+          if (snapshot.internalTestStatus !== 'Internal Test — Passed') {
+            throw new Error('Cannot approve Consultant Test as Pass: Internal Test has not been Admin Approved as PASS.');
+          }
+        }
+        if (!linkedTwr) {
+          throw new Error('Cannot approve Consultant Test as Pass: Mandatory TWR — Consultant Test document has not been uploaded.');
+        }
       }
 
       asg.status = 'Completed–Pass';
@@ -2215,29 +2868,94 @@ class DatabaseService {
         cas.activeAssignmentId = undefined;
         firestoreService.saveCASActivity(cas).catch((err) => console.error('[Firestore] Error saving CAS on pass:', err));
       }
-      if (eq) {
-        eq.atpStatusMap = eq.atpStatusMap || {};
-        eq.atpStatusMap[asg.atpCode] = 'Passed';
-        const phases = eq.atpPhases && eq.atpPhases.length > 0 ? eq.atpPhases : ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'];
-        const passedCount = phases.filter((p) => eq.atpStatusMap && eq.atpStatusMap[p] === 'Passed').length;
-        eq.passedPhases = passedCount;
-        eq.totalPhases = phases.length;
-        eq.progressPercent = Math.round((passedCount / phases.length) * 100);
-        eq.status = passedCount === phases.length ? 'Passed' : 'Testing';
-        firestoreService.saveEquipment(eq).catch((err) => console.error('[Firestore] Error saving equipment on pass:', err));
-        realtimeHub.broadcast('equipment:updated', { equipment: eq });
-      }
       if (exec) {
         exec.status = 'Approved';
         firestoreService.saveExecution(exec).catch((err) => console.error('[Firestore] Error saving exec on pass:', err));
+      }
+      if (latestSub) {
+        latestSub.approvalStatus = 'Approved Pass';
+        latestSub.adminDecision = data.decision;
+        latestSub.adminReviewerId = adminUser.id;
+        latestSub.adminReviewerName = adminUser.fullName;
+        latestSub.adminRemarks = data.remarks;
+        latestSub.reviewedAt = now;
+        firestoreService.saveTestSubmission(latestSub).catch(() => {});
+      }
+      if (linkedTwr) {
+        linkedTwr.approvalStatus = 'Consultant Test — Passed';
+        linkedTwr.adminReviewerId = adminUser.id;
+        linkedTwr.adminReviewerName = adminUser.fullName;
+        linkedTwr.approvalDateTime = now;
+        linkedTwr.remarks = data.remarks;
+        firestoreService.saveTWRDocument(linkedTwr).catch(() => {});
+        realtimeHub.broadcast('twr:updated', { twr: linkedTwr });
+      }
+
+      // Recompute equipment two-stage status (automatically moves to Ready for Inspection — Consultant after Internal Pass, or Fully Passed & Closed after Consultant Pass)
+      const updatedEq = this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
+
+      this.recordEquipmentHistory({
+        equipmentId: asg.equipmentId,
+        equipmentTag: asg.equipmentTag,
+        projectId: asg.projectId,
+        assignmentId: asg.id,
+        testStage: stage,
+        action: `${stage} Test Approved — Pass`,
+        previousStatus: prevStatus,
+        newStatus: stage === 'Internal' ? 'Internal Test — Passed' : 'Consultant Test — Passed',
+        performedByUserId: adminUser.id,
+        performedByName: adminUser.fullName,
+        performedByRole: adminUser.role,
+        remarks: data.remarks || `${stage} Test approved as PASS`,
+        twrDocumentId: linkedTwr?.id,
+        twrFileName: linkedTwr?.originalFileName,
+        twrRevisionNumber: linkedTwr?.revisionNumber,
+      });
+
+      if (stage === 'Internal' && updatedEq?.consultantTestStatus === 'Ready for Inspection — Consultant') {
+        this.recordEquipmentHistory({
+          equipmentId: asg.equipmentId,
+          equipmentTag: asg.equipmentTag,
+          projectId: asg.projectId,
+          assignmentId: asg.id,
+          testStage: 'Consultant',
+          action: 'Ready for Inspection — Consultant',
+          previousStatus: 'Not Ready',
+          newStatus: 'Ready for Inspection — Consultant',
+          performedByUserId: adminUser.id,
+          performedByName: adminUser.fullName,
+          performedByRole: adminUser.role,
+          remarks: 'Automatically unlocked for Consultant Inspection after Internal Test Admin Pass approval.',
+        });
+      } else if (stage === 'Consultant' && updatedEq?.overallCommissioningStatus === 'Fully Passed & Closed') {
+        this.recordEquipmentHistory({
+          equipmentId: asg.equipmentId,
+          equipmentTag: asg.equipmentTag,
+          projectId: asg.projectId,
+          assignmentId: asg.id,
+          testStage: 'Consultant',
+          action: 'Equipment Fully Passed & Closed',
+          previousStatus: 'Consultant Testing',
+          newStatus: 'Fully Passed & Closed',
+          performedByUserId: adminUser.id,
+          performedByName: adminUser.fullName,
+          performedByRole: adminUser.role,
+          remarks: 'Both Internal Test and Consultant Test (with TWR) are Admin Approved Pass.',
+          twrDocumentId: linkedTwr?.id,
+          twrFileName: linkedTwr?.originalFileName,
+          twrRevisionNumber: linkedTwr?.revisionNumber,
+        });
       }
 
       // Notify team member
       this.notifyUser(
         asg.assignedToUserId,
-        'Test Approved: Pass',
-        `Your test for ${asg.equipmentTag} (${asg.atpCode}) has been Approved as PASS by ${adminUser.fullName}.`,
-        'approval'
+        `${stage} Test Approved: Pass`,
+        `Your ${stage} Test for ${asg.equipmentTag} (${asg.atpCode}) has been Approved as PASS by ${adminUser.fullName}.${
+          stage === 'Internal' ? ' Equipment is now Ready for Inspection — Consultant.' : ''
+        }`,
+        'approval',
+        asg.id
       );
     } else if (data.decision === 'Approve–Fail') {
       const comment = data.remarks?.trim()
@@ -2259,22 +2977,33 @@ class DatabaseService {
         cas.activeAssignmentId = undefined;
         firestoreService.saveCASActivity(cas).catch((err) => console.error('[Firestore] Error saving CAS on fail:', err));
       }
-      if (eq) {
-        eq.atpStatusMap = eq.atpStatusMap || {};
-        eq.atpStatusMap[asg.atpCode] = 'Failed';
-        eq.status = 'Failed';
-        firestoreService.saveEquipment(eq).catch((err) => console.error('[Firestore] Error saving equipment on fail:', err));
-        realtimeHub.broadcast('equipment:updated', { equipment: eq });
-      }
       if (exec) {
         exec.status = 'Rejected';
         exec.adminComment = comment;
         exec.adminFeedback = comment;
         firestoreService.saveExecution(exec).catch((err) => console.error('[Firestore] Error saving exec on fail:', err));
       }
+      if (latestSub) {
+        latestSub.approvalStatus = 'Approved Fail';
+        latestSub.adminDecision = data.decision;
+        latestSub.adminReviewerId = adminUser.id;
+        latestSub.adminReviewerName = adminUser.fullName;
+        latestSub.adminRemarks = comment;
+        latestSub.reviewedAt = now;
+        firestoreService.saveTestSubmission(latestSub).catch(() => {});
+      }
+      if (linkedTwr) {
+        linkedTwr.approvalStatus = 'Consultant Test — Failed';
+        linkedTwr.adminReviewerId = adminUser.id;
+        linkedTwr.adminReviewerName = adminUser.fullName;
+        linkedTwr.approvalDateTime = now;
+        linkedTwr.remarks = comment;
+        firestoreService.saveTWRDocument(linkedTwr).catch(() => {});
+        realtimeHub.broadcast('twr:updated', { twr: linkedTwr });
+      }
 
-      // If retest requested, create retest assignment
-      if (data.createRetest && cas) {
+      // If retest requested alongside Fail, create retest assignment preserving testStage & TWR history
+      if (data.createRetest) {
         const retestDate = data.newScheduledDate || new Date(Date.now() + 86400000 * 2).toISOString().split('T')[0];
         asg.status = 'Retest Required';
 
@@ -2289,11 +3018,16 @@ class DatabaseService {
           equipmentId: asg.equipmentId,
           equipmentTag: asg.equipmentTag,
           equipmentName: asg.equipmentName,
+          location: asg.location,
           casActivityId: asg.casActivityId,
           atpCode: asg.atpCode,
           atpSubType: asg.atpSubType,
           checklistId: asg.checklistId,
           checklistTitle: asg.checklistTitle,
+          taskTitle: `${asg.equipmentTag} - ${asg.atpCode} [${stage} Retest]`,
+          testStage: stage,
+          linkedInternalAssignmentId: asg.linkedInternalAssignmentId,
+          latestTwrDocumentId: asg.latestTwrDocumentId,
           assignedToUserId: asg.assignedToUserId,
           assignedToName: asg.assignedToName,
           assignedByUserId: adminUser.id,
@@ -2301,7 +3035,7 @@ class DatabaseService {
           scheduledTime: data.newScheduledTime || asg.scheduledTime,
           durationMinutes: asg.durationMinutes,
           priority: 'Critical',
-          instructions: `RETEST REQUIRED: ${data.failureReason || ''} Corrective Action: ${data.correctiveAction || ''}`,
+          instructions: `RETEST REQUIRED (${stage} Test): ${data.failureReason || comment}${data.correctiveAction ? ` | Corrective Action: ${data.correctiveAction}` : ''}`,
           adminComment: comment,
           adminFeedback: comment,
           adminApprovalId: approval.id,
@@ -2313,16 +3047,150 @@ class DatabaseService {
         };
 
         this.db.assignments.push(retestAssignment);
-        cas.activeAssignmentId = retestAssignment.id;
+        if (cas) cas.activeAssignmentId = retestAssignment.id;
         approval.retestAssignmentId = retestAssignment.id;
       }
 
+      this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
+      this.recordEquipmentHistory({
+        equipmentId: asg.equipmentId,
+        equipmentTag: asg.equipmentTag,
+        projectId: asg.projectId,
+        assignmentId: asg.id,
+        testStage: stage,
+        action: `${stage} Test Approved — Fail`,
+        previousStatus: prevStatus,
+        newStatus: `${stage} Test — Failed`,
+        performedByUserId: adminUser.id,
+        performedByName: adminUser.fullName,
+        performedByRole: adminUser.role,
+        remarks: comment,
+        twrDocumentId: linkedTwr?.id,
+        twrFileName: linkedTwr?.originalFileName,
+        twrRevisionNumber: linkedTwr?.revisionNumber,
+      });
+
       this.notifyUser(
         asg.assignedToUserId,
-        'Test Result: Retest Required (Failed)',
-        `Test for ${asg.equipmentTag} (${asg.atpCode}) was evaluated as FAIL. Reason: ${data.failureReason || comment}`,
+        `${stage} Test Result: Failed${retestAssignment ? ' (Retest Required)' : ''}`,
+        `${stage} Test for ${asg.equipmentTag} (${asg.atpCode}) was evaluated as FAIL. Reason: ${data.failureReason || comment}`,
         'approval',
         retestAssignment?.id || asg.id,
+        comment,
+        `nt-approval-${approval.id}`
+      );
+    } else if (data.decision === 'Request Retest') {
+      if (['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed'].includes(asg.status)) {
+        throw new Error('This task has already been officially approved as PASS and completed.');
+      }
+      const comment = data.remarks?.trim() || 'Retest requested by Administrator.';
+      const retestDate = data.newScheduledDate || new Date(Date.now() + 86400000 * 2).toISOString().split('T')[0];
+
+      asg.status = 'Retest Required';
+      asg.active = false;
+      asg.updatedAt = now;
+      asg.adminComment = comment;
+      asg.adminFeedback = comment;
+      asg.adminApprovalId = approval.id;
+      asg.returnedAt = now;
+
+      if (latestSub) {
+        latestSub.approvalStatus = 'Retest Requested';
+        latestSub.adminDecision = data.decision;
+        latestSub.adminReviewerId = adminUser.id;
+        latestSub.adminReviewerName = adminUser.fullName;
+        latestSub.adminRemarks = comment;
+        latestSub.reviewedAt = now;
+        firestoreService.saveTestSubmission(latestSub).catch(() => {});
+      }
+      if (linkedTwr) {
+        linkedTwr.approvalStatus = 'Retest Required';
+        linkedTwr.adminReviewerId = adminUser.id;
+        linkedTwr.adminReviewerName = adminUser.fullName;
+        linkedTwr.approvalDateTime = now;
+        linkedTwr.remarks = comment;
+        firestoreService.saveTWRDocument(linkedTwr).catch(() => {});
+        realtimeHub.broadcast('twr:updated', { twr: linkedTwr });
+      }
+      if (exec) {
+        exec.status = 'Rejected';
+        exec.adminComment = comment;
+        exec.adminFeedback = comment;
+        firestoreService.saveExecution(exec).catch(() => {});
+      }
+
+      retestAssignment = {
+        id: `asg-retest-${Date.now()}`,
+        projectId: asg.projectId,
+        projectName: asg.projectName,
+        buildingId: asg.buildingId,
+        buildingName: asg.buildingName,
+        discipline: asg.discipline,
+        system: asg.system,
+        equipmentId: asg.equipmentId,
+        equipmentTag: asg.equipmentTag,
+        equipmentName: asg.equipmentName,
+        location: asg.location,
+        casActivityId: asg.casActivityId,
+        atpCode: asg.atpCode,
+        atpSubType: asg.atpSubType,
+        checklistId: asg.checklistId,
+        checklistTitle: asg.checklistTitle,
+        taskTitle: `${asg.equipmentTag} - ${asg.atpCode} [${stage} Retest]`,
+        testStage: stage,
+        linkedInternalAssignmentId: asg.linkedInternalAssignmentId,
+        latestTwrDocumentId: asg.latestTwrDocumentId,
+        assignedToUserId: asg.assignedToUserId,
+        assignedToName: asg.assignedToName,
+        assignedByUserId: adminUser.id,
+        scheduledDate: retestDate,
+        scheduledTime: data.newScheduledTime || asg.scheduledTime,
+        durationMinutes: asg.durationMinutes,
+        priority: 'High',
+        instructions: `RETEST REQUIRED (${stage} Test): ${comment}`,
+        adminComment: comment,
+        adminFeedback: comment,
+        adminApprovalId: approval.id,
+        returnedAt: now,
+        status: 'Retest In Progress',
+        active: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.db.assignments.push(retestAssignment);
+      approval.retestAssignmentId = retestAssignment.id;
+
+      if (cas) {
+        cas.status = 'In Progress';
+        cas.activeAssignmentId = retestAssignment.id;
+        firestoreService.saveCASActivity(cas).catch(() => {});
+      }
+
+      this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
+      this.recordEquipmentHistory({
+        equipmentId: asg.equipmentId,
+        equipmentTag: asg.equipmentTag,
+        projectId: asg.projectId,
+        assignmentId: asg.id,
+        testStage: stage,
+        action: `${stage} Test Retest Requested`,
+        previousStatus: prevStatus,
+        newStatus: 'Retest Required',
+        performedByUserId: adminUser.id,
+        performedByName: adminUser.fullName,
+        performedByRole: adminUser.role,
+        remarks: comment,
+        twrDocumentId: linkedTwr?.id,
+        twrFileName: linkedTwr?.originalFileName,
+        twrRevisionNumber: linkedTwr?.revisionNumber,
+      });
+
+      this.notifyUser(
+        asg.assignedToUserId,
+        `${stage} Test: Retest Requested`,
+        `Admin ${adminUser.fullName} requested a retest for ${asg.equipmentTag} (${asg.atpCode}). Remarks: ${comment}`,
+        'retest',
+        retestAssignment.id,
         comment,
         `nt-approval-${approval.id}`
       );
@@ -2343,10 +3211,36 @@ class DatabaseService {
       }
       asg.updatedAt = now;
 
+      if (latestSub) {
+        latestSub.approvalStatus = 'Rescheduled';
+        latestSub.adminDecision = data.decision;
+        latestSub.adminReviewerId = adminUser.id;
+        latestSub.adminReviewerName = adminUser.fullName;
+        latestSub.adminRemarks = data.remarks;
+        latestSub.reviewedAt = now;
+        firestoreService.saveTestSubmission(latestSub).catch(() => {});
+      }
+
+      this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
+      this.recordEquipmentHistory({
+        equipmentId: asg.equipmentId,
+        equipmentTag: asg.equipmentTag,
+        projectId: asg.projectId,
+        assignmentId: asg.id,
+        testStage: stage,
+        action: `${stage} Test Rescheduled`,
+        previousStatus: prevStatus,
+        newStatus: 'Rescheduled',
+        performedByUserId: adminUser.id,
+        performedByName: adminUser.fullName,
+        performedByRole: adminUser.role,
+        remarks: `Rescheduled to ${asg.scheduledDate} ${asg.scheduledTime}. ${data.remarks || ''}`,
+      });
+
       this.notifyUser(
         asg.assignedToUserId,
-        'Test Rescheduled',
-        `Test for ${asg.equipmentTag} (${asg.atpCode}) has been rescheduled to ${asg.scheduledDate} at ${asg.scheduledTime}.`,
+        `${stage} Test Rescheduled`,
+        `${stage} Test for ${asg.equipmentTag} (${asg.atpCode}) has been rescheduled to ${asg.scheduledDate} at ${asg.scheduledTime}.`,
         'retest',
         asg.id,
         data.remarks,
@@ -2383,10 +3277,49 @@ class DatabaseService {
         firestoreService.saveExecution(exec).catch((err) => console.error('[Firestore] Error saving exec on return:', err));
       }
 
+      if (latestSub) {
+        latestSub.approvalStatus = 'Returned for Correction';
+        latestSub.adminDecision = data.decision;
+        latestSub.adminReviewerId = adminUser.id;
+        latestSub.adminReviewerName = adminUser.fullName;
+        latestSub.adminRemarks = comment;
+        latestSub.reviewedAt = now;
+        firestoreService.saveTestSubmission(latestSub).catch(() => {});
+      }
+
+      if (linkedTwr) {
+        linkedTwr.approvalStatus = 'Returned for Correction';
+        linkedTwr.adminReviewerId = adminUser.id;
+        linkedTwr.adminReviewerName = adminUser.fullName;
+        linkedTwr.approvalDateTime = now;
+        linkedTwr.remarks = comment;
+        firestoreService.saveTWRDocument(linkedTwr).catch(() => {});
+        realtimeHub.broadcast('twr:updated', { twr: linkedTwr });
+      }
+
+      this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
+      this.recordEquipmentHistory({
+        equipmentId: asg.equipmentId,
+        equipmentTag: asg.equipmentTag,
+        projectId: asg.projectId,
+        assignmentId: asg.id,
+        testStage: stage,
+        action: `${stage} Test Returned for Correction`,
+        previousStatus: prevStatus,
+        newStatus: 'Returned for Correction',
+        performedByUserId: adminUser.id,
+        performedByName: adminUser.fullName,
+        performedByRole: adminUser.role,
+        remarks: comment,
+        twrDocumentId: linkedTwr?.id,
+        twrFileName: linkedTwr?.originalFileName,
+        twrRevisionNumber: linkedTwr?.revisionNumber,
+      });
+
       this.notifyUser(
         asg.assignedToUserId,
-        'Test Returned for Correction',
-        `Evidence for ${asg.equipmentTag} was returned for correction. Remarks: ${comment}`,
+        `${stage} Test Returned for Correction`,
+        `Evidence for ${asg.equipmentTag} (${stage} Test) was returned for correction. Remarks: ${comment}`,
         'approval',
         asg.id,
         comment,
@@ -2400,14 +3333,14 @@ class DatabaseService {
       'APPROVE_DECISION',
       'AdminApproval',
       approval.id,
-      `Decision: ${data.decision} for ${asg.equipmentTag} (${asg.atpCode}). Remarks: ${data.remarks}`
+      `Decision (${stage}): ${data.decision} for ${asg.equipmentTag} (${asg.atpCode}). Remarks: ${data.remarks}`
     );
 
     this.persist();
     firestoreService.saveApproval(approval).catch((err) => console.error('[Firestore] Error saving approval:', err));
-    firestoreService.saveAssignment(asg).catch((err) => console.error('[Firestore] Error saving approved assignment:', err));
+    this.syncAssignmentToFirestore(asg).catch(() => {});
     if (retestAssignment) {
-      firestoreService.saveAssignment(retestAssignment).catch((err) => console.error('[Firestore] Error saving retest assignment:', err));
+      this.syncAssignmentToFirestore(retestAssignment).catch(() => {});
     }
 
     realtimeHub.broadcast('approval:decided', { approval, assignment: asg, retestAssignment });
@@ -2618,21 +3551,88 @@ class DatabaseService {
     return project;
   }
 
-  public deleteProject(adminUser: User, projectId: string): boolean {
+  public async deleteProject(adminUser: User, projectId: string): Promise<boolean> {
     const index = this.db.projects.findIndex((p) => p.id === projectId);
     if (index === -1) throw new Error('Project not found');
     const project = this.db.projects[index];
 
-    // Remove project and its associated building, equipment, cas, assignments
+    const removedAsgIds = new Set(
+      this.db.assignments.filter((a) => a.projectId === projectId).map((a) => a.id)
+    );
+    const removedEqIds = new Set(
+      this.db.equipment.filter((e) => e.projectId === projectId).map((e) => e.id)
+    );
+    const removedExecIds = this.db.executions
+      .filter((ex) => removedAsgIds.has(ex.assignmentId) || removedEqIds.has(ex.equipmentId))
+      .map((ex) => ex.id);
+    const removedApprIds = this.db.approvals
+      .filter((ap) => removedAsgIds.has(ap.assignmentId) || removedEqIds.has(ap.equipmentId))
+      .map((ap) => ap.id);
+    const removedTwrs = (this.db.twrDocuments || []).filter((t) => t.projectId === projectId);
+    const removedSubs = (this.db.testSubmissions || []).filter((s) => s.projectId === projectId);
+
+    // Record durable tombstones for project and all child assignments/records
+    this.addPendingId('pendingDeletedProjectIds', projectId);
+    for (const asgId of removedAsgIds) {
+      this.removePendingId('pendingUpsertAssignmentIds', asgId);
+      this.addPendingId('pendingDeletedAssignmentIds', asgId);
+    }
+    for (const exId of removedExecIds) this.addPendingId('pendingDeletedExecutionIds', exId);
+    for (const apId of removedApprIds) this.addPendingId('pendingDeletedApprovalIds', apId);
+    for (const twr of removedTwrs) this.addPendingId('pendingDeletedTwrIds', twr.id);
+    for (const sub of removedSubs) this.addPendingId('pendingDeletedSubmissionIds', sub.id);
+
+    // Remove project and all associated records
     this.db.projects.splice(index, 1);
     this.db.buildings = this.db.buildings.filter((b) => b.projectId !== projectId);
     this.db.equipment = this.db.equipment.filter((e) => e.projectId !== projectId);
     this.db.casActivities = this.db.casActivities.filter((c) => c.projectId !== projectId);
     this.db.assignments = this.db.assignments.filter((a) => a.projectId !== projectId);
+    this.db.executions = this.db.executions.filter(
+      (ex) => !removedAsgIds.has(ex.assignmentId) && !removedEqIds.has(ex.equipmentId)
+    );
+    this.db.approvals = this.db.approvals.filter(
+      (ap) => !removedAsgIds.has(ap.assignmentId) && !removedEqIds.has(ap.equipmentId)
+    );
+    this.db.twrDocuments = (this.db.twrDocuments || []).filter((t) => t.projectId !== projectId);
+    this.db.testSubmissions = (this.db.testSubmissions || []).filter((s) => s.projectId !== projectId);
+    this.db.equipmentHistory = (this.db.equipmentHistory || []).filter((h) => h.projectId !== projectId);
 
     this.logAudit(adminUser, 'DELETE_PROJECT', 'Project', projectId, `Deleted project ${project.name} (${project.code})`);
-    this.persist();
-    firestoreService.deleteProject(projectId).catch((err: any) => console.error('[Firestore] Error deleting project:', err));
+    this.persistLocalOnly();
+
+    if (await firestoreService.deleteProject(projectId)) {
+      this.removePendingId('pendingDeletedProjectIds', projectId);
+    }
+    for (const asgId of removedAsgIds) {
+      if (await firestoreService.deleteAssignment(asgId)) {
+        this.removePendingId('pendingDeletedAssignmentIds', asgId);
+      }
+    }
+    for (const exId of removedExecIds) {
+      if (await firestoreService.deleteExecution(exId)) {
+        this.removePendingId('pendingDeletedExecutionIds', exId);
+      }
+    }
+    for (const apId of removedApprIds) {
+      if (await firestoreService.deleteApproval(apId)) {
+        this.removePendingId('pendingDeletedApprovalIds', apId);
+      }
+    }
+    for (const twr of removedTwrs) {
+      if (await firestoreService.deleteTWRDocument(twr.id)) {
+        this.removePendingId('pendingDeletedTwrIds', twr.id);
+      }
+      await twrStorageService.deleteTWRBinary(twr.id).catch(() => {});
+    }
+    for (const sub of removedSubs) {
+      if (await firestoreService.deleteTestSubmission(sub.id)) {
+        this.removePendingId('pendingDeletedSubmissionIds', sub.id);
+      }
+    }
+    this.persistLocalOnly();
+    firestoreService.saveEquipmentChunks(this.db.equipment).catch(() => {});
+    firestoreService.saveCASChunks(this.db.casActivities).catch(() => {});
     realtimeHub.broadcast('project:deleted', { projectId });
     return true;
   }
@@ -2723,14 +3723,19 @@ class DatabaseService {
       const totalPhases = phases.length;
       const progressPercent = totalPhases > 0 ? Math.round((passedCount / totalPhases) * 100) : 0;
 
+      const twoStage = this.computeEquipmentTwoStageStatus(eq);
+
       let currentStatus: 'Planned' | 'Assigned' | 'Testing' | 'Passed' | 'Failed' = 'Planned';
-      if (Object.values(atpStatusMap).includes('Failed')) {
-        currentStatus = 'Failed';
-      } else if (Object.values(atpStatusMap).includes('Testing')) {
-        currentStatus = 'Testing';
-      } else if (passedCount > 0 && passedCount === totalPhases) {
+      if (twoStage.overallCommissioningStatus === 'Fully Passed & Closed') {
         currentStatus = 'Passed';
-      } else if (passedCount > 0) {
+      } else if (twoStage.overallCommissioningStatus === 'Failed' || Object.values(atpStatusMap).includes('Failed')) {
+        currentStatus = 'Failed';
+      } else if (
+        twoStage.overallCommissioningStatus === 'Ready for Inspection — Consultant' ||
+        twoStage.overallCommissioningStatus === 'Consultant Testing' ||
+        Object.values(atpStatusMap).includes('Testing') ||
+        passedCount > 0
+      ) {
         currentStatus = 'Testing';
       } else if (Object.values(atpStatusMap).includes('Assigned')) {
         currentStatus = 'Assigned';
@@ -2747,17 +3752,55 @@ class DatabaseService {
         totalPhases,
         progressPercent,
         status: currentStatus,
+        internalTestStatus: twoStage.internalTestStatus,
+        consultantTestStatus: twoStage.consultantTestStatus,
+        overallCommissioningStatus: twoStage.overallCommissioningStatus,
+        latestTwrDocumentId: twoStage.latestTwrDocumentId,
+        latestTwrFileName: twoStage.latestTwrFileName,
+        latestTwrRevision: twoStage.latestTwrRevision,
       };
     });
   }
 
-  public getEquipmentById(equipmentId: string): { equipment: EquipmentItem; cas: CASActivity[]; assignments: TaskAssignment[] } | null {
+  public getEquipmentById(equipmentId: string): {
+    equipment: EquipmentItem;
+    cas: CASActivity[];
+    assignments: TaskAssignment[];
+    twrDocuments: TWRDocument[];
+    testSubmissions: TestSubmissionRevision[];
+    history: EquipmentHistoryEntry[];
+  } | null {
     const enrichedList = this.getEquipment();
     const eq = enrichedList.find((e) => e.id === equipmentId) || this.db.equipment.find((e) => e.id === equipmentId);
     if (!eq) return null;
-    const cas = this.db.casActivities.filter((c) => c.equipmentId === equipmentId);
-    const assignments = this.db.assignments.filter((a) => a.equipmentId === equipmentId);
-    return { equipment: eq, cas, assignments };
+    const cas = this.db.casActivities.filter(
+      (c) =>
+        (!eq.projectId || !c.projectId || c.projectId === eq.projectId) &&
+        (c.equipmentId === eq.id || tagsMatch(c.equipmentTag, eq.tag))
+    );
+    const assignments = this.db.assignments
+      .filter(
+        (a) =>
+          (!eq.projectId || !a.projectId || a.projectId === eq.projectId) &&
+          (a.equipmentId === eq.id || tagsMatch(a.equipmentTag, eq.tag))
+      )
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const twrDocuments = (this.db.twrDocuments || [])
+      .filter(
+        (t) =>
+          (!eq.projectId || !t.projectId || t.projectId === eq.projectId) &&
+          (t.equipmentId === eq.id || tagsMatch(t.equipmentTag, eq.tag))
+      )
+      .sort((a, b) => (b.revisionNumber || 0) - (a.revisionNumber || 0));
+    const testSubmissions = (this.db.testSubmissions || [])
+      .filter(
+        (s) =>
+          (!eq.projectId || !s.projectId || s.projectId === eq.projectId) &&
+          (s.equipmentId === eq.id || tagsMatch(s.equipmentTag, eq.tag))
+      )
+      .sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+    const history = this.getEquipmentHistory(eq.id, eq.tag, eq.projectId);
+    return { equipment: eq, cas, assignments, twrDocuments, testSubmissions, history };
   }
 
   public getCASActivities(query?: {
@@ -2799,8 +3842,14 @@ class DatabaseService {
   }
 
   public getAssignments(user: User, filters?: { status?: string; discipline?: string; projectId?: string }): TaskAssignment[] {
-    const targetProj = filters?.projectId && filters.projectId !== 'All' ? filters.projectId : (user.primaryProjectId || this.db.projects[0]?.id || 'prj-01');
-    let list = this.db.assignments.filter((a) => a.projectId === targetProj);
+    let list = [...this.db.assignments];
+
+    if (filters?.projectId !== 'All') {
+      const targetProj = filters?.projectId || user.primaryProjectId || this.db.projects[0]?.id;
+      if (targetProj) {
+        list = list.filter((a) => a.projectId === targetProj);
+      }
+    }
 
     // Team members see ONLY their own assigned work
     if (user.role !== 'admin') {
@@ -2817,7 +3866,33 @@ class DatabaseService {
     return list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }
 
-  public getAssignmentById(id: string): { assignment: TaskAssignment; execution?: TestExecution; checklist?: Checklist; approval?: AdminApproval } | null {
+  public getExecutions(user: User): TestExecution[] {
+    if (user.role === 'admin') return [...this.db.executions];
+    const allowedAsgIds = new Set(
+      this.db.assignments.filter((a) => a.assignedToUserId === user.id).map((a) => a.id)
+    );
+    return this.db.executions.filter((e) => allowedAsgIds.has(e.assignmentId));
+  }
+
+  public getApprovals(user: User): AdminApproval[] {
+    if (user.role === 'admin') return [...this.db.approvals];
+    const allowedAsgIds = new Set(
+      this.db.assignments.filter((a) => a.assignedToUserId === user.id).map((a) => a.id)
+    );
+    return this.db.approvals.filter(
+      (ap) => allowedAsgIds.has(ap.assignmentId) || (ap.retestAssignmentId && allowedAsgIds.has(ap.retestAssignmentId))
+    );
+  }
+
+  public getAssignmentById(id: string): {
+    assignment: TaskAssignment;
+    execution?: TestExecution;
+    checklist?: Checklist;
+    approval?: AdminApproval;
+    twrDocuments: TWRDocument[];
+    submissionRevisions: TestSubmissionRevision[];
+    equipmentHistory: EquipmentHistoryEntry[];
+  } | null {
     const asg = this.db.assignments.find((a) => a.id === id);
     if (!asg) return null;
     const exec = this.db.executions.find((e) => e.assignmentId === id);
@@ -2827,7 +3902,9 @@ class DatabaseService {
             this.db.checklists.find((c) => c.atpCode === asg.atpCode) ||
             this.db.checklists[0];
     }
-    const app = this.db.approvals.find((a) => a.assignmentId === id || a.retestAssignmentId === id);
+    const app = this.db.approvals
+      .filter((a) => a.assignmentId === id || a.retestAssignmentId === id)
+      .sort((a, b) => new Date(b.approvedAt).getTime() - new Date(a.approvedAt).getTime())[0];
 
     // Ensure adminComment on assignment matches approval remarks if not already set
     if (app && (!asg.adminComment || asg.adminComment.trim() === '')) {
@@ -2839,7 +3916,289 @@ class DatabaseService {
       }
     }
 
-    return { assignment: asg, execution: exec, checklist: chk, approval: app };
+    const twrDocuments = (this.db.twrDocuments || [])
+      .filter(
+        (t) =>
+          t.assignmentId === id ||
+          (asg.testStage === 'Consultant' &&
+            t.projectId === asg.projectId &&
+            (t.equipmentId === asg.equipmentId || tagsMatch(t.equipmentTag, asg.equipmentTag)))
+      )
+      .sort((a, b) => (b.revisionNumber || 0) - (a.revisionNumber || 0));
+
+    const submissionRevisions = (this.db.testSubmissions || [])
+      .filter((s) => s.assignmentId === id)
+      .sort((a, b) => b.revisionNumber - a.revisionNumber);
+
+    const equipmentHistory = this.getEquipmentHistory(asg.equipmentId, asg.equipmentTag, asg.projectId);
+
+    return {
+      assignment: asg,
+      execution: exec,
+      checklist: chk,
+      approval: app,
+      twrDocuments,
+      submissionRevisions,
+      equipmentHistory,
+    };
+  }
+
+  // ==========================================
+  // TWR Cloud Document Upload, Revisions & Equipment Audit History
+  // ==========================================
+  public recordEquipmentHistory(entry: Omit<EquipmentHistoryEntry, 'id' | 'timestamp'>): EquipmentHistoryEntry {
+    const fullEntry: EquipmentHistoryEntry = {
+      ...entry,
+      id: `hist-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      timestamp: new Date().toISOString(),
+    };
+    if (!this.db.equipmentHistory) this.db.equipmentHistory = [];
+    this.db.equipmentHistory.unshift(fullEntry);
+    this.persistLocalOnly();
+    firestoreService.saveEquipmentHistory(fullEntry).catch((err) => console.error('[Firestore] Error saving equipment history:', err));
+    realtimeHub.broadcast('history:updated', { entry: fullEntry, equipmentId: fullEntry.equipmentId });
+    return fullEntry;
+  }
+
+  public getEquipmentHistory(equipmentId: string, equipmentTag?: string, projectId?: string): EquipmentHistoryEntry[] {
+    return (this.db.equipmentHistory || [])
+      .filter(
+        (h) =>
+          (!projectId || !h.projectId || h.projectId === projectId) &&
+          (h.equipmentId === equipmentId || (equipmentTag && tagsMatch(h.equipmentTag, equipmentTag)))
+      )
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  }
+
+  public getTestSubmissions(filters?: { projectId?: string; equipmentId?: string; assignmentId?: string; testStage?: TestStage }): TestSubmissionRevision[] {
+    let list = [...(this.db.testSubmissions || [])];
+    if (filters?.projectId && filters.projectId !== 'All') {
+      list = list.filter((s) => s.projectId === filters.projectId);
+    }
+    if (filters?.equipmentId) {
+      list = list.filter((s) => s.equipmentId === filters.equipmentId);
+    }
+    if (filters?.assignmentId) {
+      list = list.filter((s) => s.assignmentId === filters.assignmentId);
+    }
+    if (filters?.testStage) {
+      list = list.filter((s) => s.testStage === filters.testStage);
+    }
+    return list.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+  }
+
+  public getTWRDocuments(filters?: {
+    projectId?: string;
+    equipmentName?: string;
+    equipmentTag?: string;
+    approvalStatus?: string;
+    search?: string;
+    latestOnly?: boolean;
+  }): TWRDocument[] {
+    let list = [...(this.db.twrDocuments || [])];
+    if (filters?.projectId && filters.projectId !== 'All') {
+      list = list.filter((t) => t.projectId === filters.projectId);
+    }
+    if (filters?.equipmentName && filters.equipmentName !== 'All') {
+      const q = filters.equipmentName.toLowerCase();
+      list = list.filter((t) => (t.equipmentName || '').toLowerCase().includes(q));
+    }
+    if (filters?.equipmentTag && filters.equipmentTag !== 'All') {
+      const q = filters.equipmentTag.toLowerCase();
+      list = list.filter((t) => (t.equipmentTag || '').toLowerCase().includes(q));
+    }
+    if (filters?.approvalStatus && filters.approvalStatus !== 'All') {
+      list = list.filter((t) => t.approvalStatus === filters.approvalStatus);
+    }
+    if (filters?.search) {
+      const q = filters.search.toLowerCase();
+      list = list.filter(
+        (t) =>
+          (t.originalFileName || '').toLowerCase().includes(q) ||
+          (t.equipmentTag || '').toLowerCase().includes(q) ||
+          (t.equipmentName || '').toLowerCase().includes(q) ||
+          (t.uploadedByName || '').toLowerCase().includes(q)
+      );
+    }
+    if (filters?.latestOnly) {
+      list = list.filter((t) => t.isLatestRevision !== false);
+    }
+    return list.sort((a, b) => {
+      const timeDiff = new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime();
+      if (timeDiff !== 0) return timeDiff;
+      return (b.revisionNumber || 0) - (a.revisionNumber || 0);
+    });
+  }
+
+  public getTWRDocumentById(twrId: string): TWRDocument | null {
+    return (this.db.twrDocuments || []).find((t) => t.id === twrId) || null;
+  }
+
+  public async uploadTWRDocument(
+    user: User,
+    payload: {
+      assignmentId: string;
+      originalFileName: string;
+      fileType: string;
+      contentBase64: string;
+      remarks?: string;
+    }
+  ): Promise<TWRDocument> {
+    const asg = this.db.assignments.find((a) => a.id === payload.assignmentId);
+    if (!asg) throw new Error('Consultant Test assignment not found.');
+
+    if (user.role !== 'admin' && asg.assignedToUserId !== user.id) {
+      throw new Error('Unauthorized to upload TWR for this assignment.');
+    }
+
+    if ((asg.testStage || 'Internal') !== 'Consultant') {
+      throw new Error('TWR — Consultant Test documents can only be uploaded for Consultant Test assignments.');
+    }
+
+    const eq = this.db.equipment.find(
+      (e) =>
+        (e.id === asg.equipmentId || tagsMatch(e.tag, asg.equipmentTag)) &&
+        (!asg.projectId || !e.projectId || e.projectId === asg.projectId)
+    );
+    if (eq) {
+      const snapshot = this.computeEquipmentTwoStageStatus(eq);
+      if (snapshot.internalTestStatus !== 'Internal Test — Passed') {
+        throw new Error('Internal Test must be Admin Approved as PASS before uploading a Consultant Test TWR.');
+      }
+    }
+
+    const rawBase64 = (payload.contentBase64 || '').replace(/^data:[^;]+;base64,/, '');
+    if (!rawBase64) {
+      throw new Error('Empty TWR file payload.');
+    }
+    const buffer = Buffer.from(rawBase64, 'base64');
+    if (buffer.length === 0) {
+      throw new Error('Invalid or empty TWR document binary.');
+    }
+    if (buffer.length > 25 * 1024 * 1024) {
+      throw new Error('TWR document exceeds maximum allowed size of 25 MB.');
+    }
+
+    const allowedExt = /\.(pdf|doc|docx|xls|xlsx|png|jpg|jpeg|txt)$/i;
+    if (!allowedExt.test(payload.originalFileName || '')) {
+      throw new Error('Unsupported TWR document format. Please upload PDF, DOC/DOCX, XLS/XLSX, or PNG/JPG.');
+    }
+
+    if (!this.db.twrDocuments) this.db.twrDocuments = [];
+
+    // Compute revision number across all prior TWR uploads for this equipment & Consultant Test (never deletes prior revisions)
+    const previousForEquipment = this.db.twrDocuments.filter(
+      (t) =>
+        t.projectId === asg.projectId &&
+        (t.equipmentId === asg.equipmentId || tagsMatch(t.equipmentTag, asg.equipmentTag))
+    );
+    const maxRev = previousForEquipment.reduce((acc, cur) => Math.max(acc, cur.revisionNumber || 0), 0);
+    const revisionNumber = maxRev + 1;
+
+    for (const prev of previousForEquipment) {
+      if (prev.isLatestRevision) {
+        prev.isLatestRevision = false;
+        firestoreService.saveTWRDocument(prev).catch(() => {});
+      }
+    }
+
+    const twrId = `twr-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const { folderPath, fullPath, safeFileName } = buildLogicalTWRFilePath({
+      projectName: asg.projectName,
+      equipmentName: asg.equipmentName,
+      equipmentTag: asg.equipmentTag,
+      revisionNumber,
+      originalFileName: payload.originalFileName,
+    });
+
+    const storageResult = await twrStorageService.uploadTWRBinary({
+      twrId,
+      logicalFilePath: fullPath,
+      originalFileName: safeFileName,
+      mimeType: payload.fileType || 'application/pdf',
+      buffer,
+    });
+
+    const internalExec = this.db.executions.find(
+      (e) =>
+        e.equipmentId === asg.equipmentId &&
+        (e.assignmentId === asg.linkedInternalAssignmentId || (e.testStage || 'Internal') === 'Internal')
+    );
+    const consultantExec = this.db.executions.find((e) => e.assignmentId === asg.id);
+
+    const now = new Date().toISOString();
+    const twrDoc: TWRDocument = {
+      id: twrId,
+      projectId: asg.projectId,
+      projectName: asg.projectName,
+      buildingName: asg.buildingName,
+      discipline: asg.discipline,
+      system: asg.system,
+      equipmentId: asg.equipmentId,
+      equipmentName: asg.equipmentName,
+      equipmentTag: asg.equipmentTag,
+      atpCode: asg.atpCode,
+      testType: 'Consultant Test',
+      assignmentId: asg.id,
+      internalTestRecordId: internalExec?.id || asg.linkedInternalAssignmentId,
+      consultantTestRecordId: consultantExec?.id,
+      uploadedByUserId: user.id,
+      uploadedByName: user.fullName,
+      uploadedAt: now,
+      originalFileName: safeFileName,
+      storedFilePath: storageResult.storedFilePath,
+      logicalFolderPath: folderPath,
+      storageBackend: storageResult.storageBackend,
+      fileType: payload.fileType || 'application/pdf',
+      fileSizeBytes: buffer.length,
+      revisionNumber,
+      isLatestRevision: true,
+      approvalStatus: 'Uploaded — Pending Submission',
+      remarks: payload.remarks,
+    };
+
+    this.db.twrDocuments.unshift(twrDoc);
+    asg.latestTwrDocumentId = twrDoc.id;
+    asg.updatedAt = now;
+    if (consultantExec) {
+      consultantExec.twrDocumentId = twrDoc.id;
+      firestoreService.saveExecution(consultantExec).catch(() => {});
+    }
+
+    this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
+    this.recordEquipmentHistory({
+      equipmentId: asg.equipmentId,
+      equipmentTag: asg.equipmentTag,
+      projectId: asg.projectId,
+      assignmentId: asg.id,
+      testStage: 'Consultant',
+      action: `TWR Document Uploaded (Rev ${revisionNumber})`,
+      previousStatus: asg.status,
+      newStatus: asg.status,
+      performedByUserId: user.id,
+      performedByName: user.fullName,
+      performedByRole: user.role,
+      remarks: `Uploaded ${safeFileName} (${(buffer.length / 1024).toFixed(1)} KB) to ${folderPath}`,
+      twrDocumentId: twrDoc.id,
+      twrFileName: twrDoc.originalFileName,
+      twrRevisionNumber: revisionNumber,
+      attachmentCount: 1,
+    });
+
+    this.logAudit(
+      user,
+      'UPLOAD_TWR',
+      'TWRDocument',
+      twrDoc.id,
+      `Uploaded TWR Rev ${revisionNumber} (${safeFileName}) for ${asg.equipmentTag}`
+    );
+
+    this.persist();
+    await firestoreService.saveTWRDocument(twrDoc);
+    await this.syncAssignmentToFirestore(asg);
+
+    realtimeHub.broadcast('twr:uploaded', { twr: twrDoc, assignment: asg });
+    return twrDoc;
   }
 
   public getChecklists(): Checklist[] {
@@ -3212,13 +4571,22 @@ class DatabaseService {
     const count = toDeleteIds.size;
     const targetProj = params.projectId || this.db.casActivities.find((c) => toDeleteIds.has(c.id))?.projectId;
 
-    // Remove linked assignments
+    // Remove linked assignments & record tombstones
+    const removedLinkedAsgIds: string[] = [];
     this.db.assignments = this.db.assignments.filter((a) => {
       if (a.casActivityId && toDeleteIds.has(a.casActivityId)) {
+        removedLinkedAsgIds.push(a.id);
+        this.removePendingId('pendingUpsertAssignmentIds', a.id);
+        this.addPendingId('pendingDeletedAssignmentIds', a.id);
         return false;
       }
       return true;
     });
+    for (const asgId of removedLinkedAsgIds) {
+      if (await firestoreService.deleteAssignment(asgId)) {
+        this.removePendingId('pendingDeletedAssignmentIds', asgId);
+      }
+    }
 
     // Remove the activities
     this.db.casActivities = this.db.casActivities.filter((c) => !toDeleteIds.has(c.id));

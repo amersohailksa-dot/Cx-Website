@@ -5,8 +5,24 @@ import { execSync } from 'child_process';
 import { verifyPassword } from './crypto.js';
 import { dbService } from './db.js';
 import { realtimeHub } from './realtime.js';
+import { twrStorageService } from './twrStorage.js';
 
 export const apiRouter = express.Router();
+
+function parseCookieToken(cookieHeader?: string): string | null {
+  if (!cookieHeader) return null;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key === 'mep_session_token' && val) {
+      return decodeURIComponent(val);
+    }
+  }
+  return null;
+}
 
 // Middleware: Extract user from Bearer token
 export function requireAuth(req: Request, res: Response, next: express.NextFunction) {
@@ -19,6 +35,40 @@ export function requireAuth(req: Request, res: Response, next: express.NextFunct
   const user = dbService.getUserByToken(token);
 
   if (!user) {
+    return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+  }
+
+  (req as any).user = user;
+  (req as any).token = token;
+  next();
+}
+
+// Middleware: Accept Bearer token OR HttpOnly session cookie (supports authenticated Excel/browser TWR links)
+export function requireAuthWithCookie(req: Request, res: Response, next: express.NextFunction) {
+  const authHeader = req.headers.authorization;
+  let token: string | null = null;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    token = authHeader.substring(7).trim();
+  } else {
+    token = parseCookieToken(req.headers.cookie);
+  }
+
+  if (!token) {
+    if (req.headers.accept && req.headers.accept.includes('text/html')) {
+      return res.status(401).send(
+        '<!doctype html><html><body style="font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:40px;text-align:center;"><h2>Authentication Required</h2><p>Please sign in to the MEP Testing & Commissioning Portal first to access protected TWR documents.</p><a href="/" style="color:#22d3ee;">Return to Portal Sign-In</a></body></html>'
+      );
+    }
+    return res.status(401).json({ error: 'Authentication required to access TWR document.' });
+  }
+
+  const user = dbService.getUserByToken(token);
+  if (!user) {
+    if (req.headers.accept && req.headers.accept.includes('text/html')) {
+      return res.status(401).send(
+        '<!doctype html><html><body style="font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:40px;text-align:center;"><h2>Session Expired</h2><p>Your session has expired. Please sign in to the MEP Testing & Commissioning Portal again.</p><a href="/" style="color:#22d3ee;">Sign In</a></body></html>'
+      );
+    }
     return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
   }
 
@@ -79,6 +129,14 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
   const token = dbService.createSession(user.id);
   dbService.logAudit(user, 'USER_LOGIN', 'Session', user.id, `User @${user.username} signed in.`);
 
+  // Set HttpOnly session cookie so authenticated Excel/browser TWR download hyperlinks stay protected without public links
+  res.cookie('mep_session_token', token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  });
+
   return res.json({
     token,
     user,
@@ -95,6 +153,7 @@ apiRouter.post('/auth/logout', requireAuth, (req: Request, res: Response) => {
   const user = (req as any).user;
   dbService.destroySession(token);
   dbService.logAudit(user, 'USER_LOGOUT', 'Session', user.id, `User @${user.username} signed out.`);
+  res.clearCookie('mep_session_token', { path: '/' });
   return res.json({ success: true });
 });
 
@@ -135,10 +194,10 @@ apiRouter.put('/projects/:id', requireAuth, requireAdmin, (req: Request, res: Re
   }
 });
 
-apiRouter.delete('/projects/:id', requireAuth, requireAdmin, (req: Request, res: Response) => {
+apiRouter.delete('/projects/:id', requireAuth, requireAdmin, async (req: Request, res: Response) => {
   const adminUser = (req as any).user;
   try {
-    dbService.deleteProject(adminUser, req.params.id);
+    await dbService.deleteProject(adminUser, req.params.id);
     return res.json({ success: true, message: 'Project removed successfully.' });
   } catch (err: any) {
     return res.status(400).json({ error: err.message });
@@ -168,6 +227,12 @@ apiRouter.get('/equipment/:id', requireAuth, (req: Request, res: Response) => {
   const result = dbService.getEquipmentById(req.params.id);
   if (!result) return res.status(404).json({ error: 'Equipment not found' });
   return res.json(result);
+});
+
+apiRouter.get('/equipment/:id/history', requireAuth, (req: Request, res: Response) => {
+  const eqResult = dbService.getEquipmentById(req.params.id);
+  if (!eqResult) return res.status(404).json({ error: 'Equipment not found' });
+  return res.json(eqResult.history);
 });
 
 // ==========================================
@@ -261,10 +326,11 @@ apiRouter.post('/cas-activities/import', requireAuth, requireAdmin, async (req: 
 // ==========================================
 apiRouter.get('/assignments', requireAuth, (req: Request, res: Response) => {
   const user = (req as any).user;
-  const { status, discipline } = req.query;
+  const { status, discipline, projectId } = req.query;
   const assignments = dbService.getAssignments(user, {
     status: status as string,
     discipline: discipline as string,
+    projectId: projectId as string,
   });
   return res.json(assignments);
 });
@@ -361,8 +427,18 @@ apiRouter.post('/assignments/:id/submit', requireAuth, (req: Request, res: Respo
 });
 
 // ==========================================
-// Admin Approvals (4 Decisions)
+// Admin Approvals (5 Decisions)
 // ==========================================
+apiRouter.get('/executions', requireAuth, (req: Request, res: Response) => {
+  const user = (req as any).user;
+  return res.json(dbService.getExecutions(user));
+});
+
+apiRouter.get('/approvals', requireAuth, (req: Request, res: Response) => {
+  const user = (req as any).user;
+  return res.json(dbService.getApprovals(user));
+});
+
 apiRouter.post('/approvals/decide', requireAuth, requireAdmin, (req: Request, res: Response) => {
   const adminUser = (req as any).user;
   try {
@@ -371,6 +447,109 @@ apiRouter.post('/approvals/decide', requireAuth, requireAdmin, (req: Request, re
   } catch (err: any) {
     return res.status(400).json({ error: err.message });
   }
+});
+
+// ==========================================
+// Test Submissions (Stage-Separated Revision History)
+// ==========================================
+apiRouter.get('/test-submissions', requireAuth, (req: Request, res: Response) => {
+  const { projectId, equipmentId, assignmentId, testStage } = req.query;
+  const list = dbService.getTestSubmissions({
+    projectId: projectId as string,
+    equipmentId: equipmentId as string,
+    assignmentId: assignmentId as string,
+    testStage: testStage as any,
+  });
+  return res.json(list);
+});
+
+// ==========================================
+// TWR — Consultant Test Cloud Document Management
+// ==========================================
+apiRouter.post('/twr/upload', requireAuth, async (req: Request, res: Response) => {
+  const user = (req as any).user;
+  try {
+    const twrDoc = await dbService.uploadTWRDocument(user, req.body);
+    return res.status(201).json(twrDoc);
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message || 'Failed to upload TWR document.' });
+  }
+});
+
+apiRouter.get('/twr', requireAuth, (req: Request, res: Response) => {
+  const user = (req as any).user;
+  const { projectId, equipmentName, equipmentTag, approvalStatus, search, latestOnly } = req.query;
+  let docs = dbService.getTWRDocuments({
+    projectId: projectId as string,
+    equipmentName: equipmentName as string,
+    equipmentTag: equipmentTag as string,
+    approvalStatus: approvalStatus as string,
+    search: search as string,
+    latestOnly: latestOnly === 'true',
+  });
+  if (user.role !== 'admin') {
+    const allowedProjects = new Set([user.primaryProjectId, ...(user.projectIds || [])].filter(Boolean));
+    docs = docs.filter((d) => allowedProjects.size === 0 || allowedProjects.has(d.projectId));
+  }
+  return res.json(docs);
+});
+
+apiRouter.get('/twr/:id', requireAuth, (req: Request, res: Response) => {
+  const twr = dbService.getTWRDocumentById(req.params.id);
+  if (!twr) return res.status(404).json({ error: 'TWR document not found.' });
+  return res.json(twr);
+});
+
+apiRouter.get('/twr/:id/download', requireAuthWithCookie, async (req: Request, res: Response) => {
+  const user = (req as any).user;
+  const twr = dbService.getTWRDocumentById(req.params.id);
+  if (!twr) return res.status(404).json({ error: 'TWR document not found.' });
+
+  if (user.role !== 'admin') {
+    const allowedProjects = new Set([user.primaryProjectId, ...(user.projectIds || [])].filter(Boolean));
+    if (allowedProjects.size > 0 && !allowedProjects.has(twr.projectId)) {
+      return res.status(403).json({ error: 'Access denied to this project TWR document.' });
+    }
+  }
+
+  const buffer = await twrStorageService.readTWRBinary(twr);
+  if (!buffer) {
+    return res.status(404).json({ error: 'TWR binary file not found in cloud storage.' });
+  }
+
+  res.setHeader('Content-Type', twr.fileType || 'application/octet-stream');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${encodeURIComponent(twr.originalFileName)}"`
+  );
+  res.setHeader('Content-Length', String(buffer.length));
+  return res.send(buffer);
+});
+
+apiRouter.get('/twr/:id/preview', requireAuthWithCookie, async (req: Request, res: Response) => {
+  const user = (req as any).user;
+  const twr = dbService.getTWRDocumentById(req.params.id);
+  if (!twr) return res.status(404).json({ error: 'TWR document not found.' });
+
+  if (user.role !== 'admin') {
+    const allowedProjects = new Set([user.primaryProjectId, ...(user.projectIds || [])].filter(Boolean));
+    if (allowedProjects.size > 0 && !allowedProjects.has(twr.projectId)) {
+      return res.status(403).json({ error: 'Access denied to this project TWR document.' });
+    }
+  }
+
+  const buffer = await twrStorageService.readTWRBinary(twr);
+  if (!buffer) {
+    return res.status(404).json({ error: 'TWR binary file not found in cloud storage.' });
+  }
+
+  res.setHeader('Content-Type', twr.fileType || 'application/pdf');
+  res.setHeader(
+    'Content-Disposition',
+    `inline; filename="${encodeURIComponent(twr.originalFileName)}"`
+  );
+  res.setHeader('Content-Length', String(buffer.length));
+  return res.send(buffer);
 });
 
 // ==========================================

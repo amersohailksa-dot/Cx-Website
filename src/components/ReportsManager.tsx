@@ -17,17 +17,36 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
-import { DashboardMetrics, EquipmentItem, TaskAssignment, User } from '../types';
+import {
+  DashboardMetrics,
+  EquipmentItem,
+  TWRDocument,
+  TaskAssignment,
+  TestSubmissionRevision,
+  User,
+} from '../types';
+import { exportCommissioningWorkbookXlsx } from '../utils/excelExport';
 
 export const ReportsManager: React.FC = () => {
-  const { casActivities: liveCAS, tasks: liveTasks } = useRealtime();
+  const { selectedProjectId, projects } = useAuth();
+  const {
+    casActivities: liveCAS,
+    tasks: liveTasks,
+    equipment: liveEquipment,
+    twrDocuments: liveTwrs,
+    testSubmissions: liveSubs,
+  } = useRealtime();
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
   const [assignments, setAssignments] = useState<TaskAssignment[]>([]);
   const [equipmentList, setEquipmentList] = useState<EquipmentItem[]>([]);
+  const [twrDocuments, setTwrDocuments] = useState<TWRDocument[]>([]);
+  const [testSubmissions, setTestSubmissions] = useState<TestSubmissionRevision[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
+  const [exportNotice, setExportNotice] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [reportType, setReportType] = useState<
     'equipment_progress' | 'discipline' | 'atp' | 'quality' | 'team' | 'planned_vs_actual'
   >('equipment_progress');
@@ -41,16 +60,21 @@ export const ReportsManager: React.FC = () => {
     const loadData = async () => {
       try {
         setLoading(true);
-        const [m, asgs, eq, uList] = await Promise.all([
-          api.getDashboardMetrics(),
-          api.getAssignments(),
-          api.getEquipment(),
+        const projParam = selectedProjectId && selectedProjectId !== 'All' ? selectedProjectId : undefined;
+        const [m, asgs, eq, uList, twrs, subs] = await Promise.all([
+          api.getDashboardMetrics(projParam),
+          api.getAssignments(projParam ? { projectId: projParam } : undefined),
+          api.getEquipment(projParam ? { projectId: projParam } : undefined),
           api.getUsers(),
+          api.getTWRDocuments(projParam ? { projectId: projParam } : undefined).catch(() => []),
+          api.getTestSubmissions(projParam ? { projectId: projParam } : undefined).catch(() => []),
         ]);
         setMetrics(m);
         setAssignments(asgs);
         setEquipmentList(eq);
         setUsers(uList);
+        setTwrDocuments(twrs);
+        setTestSubmissions(subs);
       } catch (err) {
         console.error('Failed to load report data:', err);
       } finally {
@@ -58,7 +82,38 @@ export const ReportsManager: React.FC = () => {
       }
     };
     loadData();
-  }, []);
+  }, [selectedProjectId]);
+
+  const activeEquipment =
+    liveEquipment && liveEquipment.length > 0
+      ? selectedProjectId && selectedProjectId !== 'All'
+        ? liveEquipment.filter((e) => e.projectId === selectedProjectId)
+        : liveEquipment
+      : equipmentList;
+
+  const activeAssignments =
+    liveTasks && liveTasks.length > 0
+      ? selectedProjectId && selectedProjectId !== 'All'
+        ? liveTasks.filter((t) => t.projectId === selectedProjectId)
+        : liveTasks
+      : assignments;
+
+  const activeTwrs =
+    liveTwrs && liveTwrs.length > 0
+      ? selectedProjectId && selectedProjectId !== 'All'
+        ? liveTwrs.filter((t) => t.projectId === selectedProjectId)
+        : liveTwrs
+      : twrDocuments;
+
+  const activeSubmissions =
+    liveSubs && liveSubs.length > 0
+      ? selectedProjectId && selectedProjectId !== 'All'
+        ? liveSubs.filter((s) => s.projectId === selectedProjectId)
+        : liveSubs
+      : testSubmissions;
+
+  const currentProjectName =
+    projects.find((p) => p.id === selectedProjectId)?.name || 'All_Projects';
 
   const handlePrint = () => {
     window.print();
@@ -118,15 +173,40 @@ export const ReportsManager: React.FC = () => {
     };
   };
 
+  const handleExportExcelXlsx = () => {
+    setExportNotice(null);
+    if (activeEquipment.length === 0) {
+      setExportNotice({ type: 'error', text: 'No equipment records available to export.' });
+      return;
+    }
+    try {
+      const fileName = exportCommissioningWorkbookXlsx({
+        equipment: activeEquipment,
+        assignments: activeAssignments,
+        twrDocuments: activeTwrs,
+        testSubmissions: activeSubmissions,
+        originUrl: window.location.origin,
+        projectName: currentProjectName,
+      });
+      setExportNotice({
+        type: 'success',
+        text: `Downloaded ${fileName} with Two-Stage Status & Conditional Cloud TWR Hyperlinks.`,
+      });
+    } catch (err: any) {
+      setExportNotice({ type: 'error', text: err?.message || 'Failed to generate Excel workbook.' });
+    }
+  };
+
   const handleExportEquipmentCSV = () => {
-    if (equipmentList.length === 0) {
-      alert('No equipment records available to export.');
+    setExportNotice(null);
+    if (activeEquipment.length === 0) {
+      setExportNotice({ type: 'error', text: 'No equipment records available to export.' });
       return;
     }
 
     const headers =
       'Equipment Tag,Equipment Name,Discipline,System,Building,Floor,Location,ATP-01 (IAT),ATP-02 (Pre-Cx),ATP-03 (Cx/TAB),ATP-04 (Interface),ATP-05 (IST),Passed Phases,Total Phases,Progress %,Overall Status\n';
-    const rows = equipmentList
+    const rows = activeEquipment
       .map((eq) => {
         const stats = calculateEqProgress(eq);
         return `"${eq.tag}","${(eq.name || '').replace(/"/g, '""')}","${eq.discipline}","${
@@ -184,7 +264,7 @@ export const ReportsManager: React.FC = () => {
   };
 
   // Filtered equipment list for UI display
-  const filteredEquipment = equipmentList.filter((eq) => {
+  const filteredEquipment = activeEquipment.filter((eq) => {
     const matchesSearch =
       !eqSearch.trim() ||
       eq.tag.toLowerCase().includes(eqSearch.toLowerCase()) ||
@@ -211,12 +291,12 @@ export const ReportsManager: React.FC = () => {
   });
 
   // Calculate Equipment Summary Metrics
-  const totalEquipCount = equipmentList.length;
+  const totalEquipCount = activeEquipment.length;
   let totalFullyCommissioned = 0;
   let totalInTesting = 0;
   let totalPlanned = 0;
 
-  equipmentList.forEach((eq) => {
+  activeEquipment.forEach((eq) => {
     const stats = calculateEqProgress(eq);
     if (stats.overallStatus === 'Completed–Pass') totalFullyCommissioned++;
     else if (stats.overallStatus === 'In Testing') totalInTesting++;
@@ -248,15 +328,25 @@ export const ReportsManager: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2 print:hidden">
             <button
               onClick={handlePrint}
-              className="flex items-center space-x-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 transition-all"
+              className="whitespace-nowrap shrink-0 flex items-center space-x-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 transition-all"
             >
               <Printer className="h-3.5 w-3.5" />
               <span>Print / Save PDF</span>
             </button>
 
             <button
+              id="export-commissioning-twr-xlsx-btn"
+              onClick={handleExportExcelXlsx}
+              className="whitespace-nowrap shrink-0 flex items-center space-x-1.5 rounded-lg border border-cyan-500/50 bg-cyan-950/60 px-3.5 py-2 text-xs font-bold text-cyan-200 hover:bg-cyan-900/50 transition-all shadow-sm"
+              title="Export Excel (.xlsx) with Internal Test, Consultant Test & Cloud TWR Hyperlinks"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-cyan-400" />
+              <span>Export Commissioning &amp; TWR Excel (.xlsx)</span>
+            </button>
+
+            <button
               onClick={handleExportEquipmentCSV}
-              className="flex items-center space-x-1.5 rounded-lg border border-emerald-600/50 bg-emerald-950/40 px-3.5 py-2 text-xs font-bold text-emerald-300 hover:bg-emerald-900/40 transition-all"
+              className="whitespace-nowrap shrink-0 flex items-center space-x-1.5 rounded-lg border border-emerald-600/50 bg-emerald-950/40 px-3.5 py-2 text-xs font-bold text-emerald-300 hover:bg-emerald-900/40 transition-all"
               title="Export complete equipment-wise commissioning status CSV"
             >
               <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-400" />
@@ -265,13 +355,31 @@ export const ReportsManager: React.FC = () => {
 
             <button
               onClick={handleExportCSV}
-              className="flex items-center space-x-1.5 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 px-4 py-2 text-xs font-bold text-white shadow-md shadow-cyan-500/20 hover:from-cyan-400 hover:to-blue-500 transition-all"
+              className="whitespace-nowrap shrink-0 flex items-center space-x-1.5 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 px-4 py-2 text-xs font-bold text-white shadow-md shadow-cyan-500/20 hover:from-cyan-400 hover:to-blue-500 transition-all"
             >
               <Download className="h-3.5 w-3.5" />
               <span>Export Active Tab CSV</span>
             </button>
           </div>
         </div>
+
+        {exportNotice && (
+          <div
+            className={`mt-4 flex items-center justify-between rounded-xl border px-4 py-2.5 text-xs print:hidden ${
+              exportNotice.type === 'error'
+                ? 'border-red-500/40 bg-red-950/30 text-red-200'
+                : 'border-emerald-500/40 bg-emerald-950/30 text-emerald-200'
+            }`}
+          >
+            <span>{exportNotice.text}</span>
+            <button
+              onClick={() => setExportNotice(null)}
+              className="ml-4 text-[11px] font-semibold underline opacity-80 hover:opacity-100"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {/* Report Category Navigation */}
         <div className="mt-5 flex flex-wrap gap-2 border-t border-slate-800 pt-4 print:hidden">
@@ -405,6 +513,7 @@ export const ReportsManager: React.FC = () => {
                     <th className="py-2.5 text-center">ATP-03 (Cx/TAB)</th>
                     <th className="py-2.5 text-center">ATP-04 (Interface)</th>
                     <th className="py-2.5 text-center">ATP-05 (IST)</th>
+                    <th className="py-2.5">Stages &amp; Cloud TWR</th>
                     <th className="py-2.5 text-center">Progress</th>
                     <th className="py-2.5 text-right">Overall Status</th>
                   </tr>
@@ -412,7 +521,7 @@ export const ReportsManager: React.FC = () => {
                 <tbody className="divide-y divide-slate-800/60 print:divide-slate-200">
                   {filteredEquipment.length === 0 ? (
                     <tr>
-                      <td colSpan={10} className="py-8 text-center text-slate-400">
+                      <td colSpan={11} className="py-8 text-center text-slate-400">
                         No equipment units match the selected criteria.
                       </td>
                     </tr>
@@ -480,6 +589,31 @@ export const ReportsManager: React.FC = () => {
                           <td className="py-3 text-center">{renderPhaseBadge(stats.p3)}</td>
                           <td className="py-3 text-center">{renderPhaseBadge(stats.p4)}</td>
                           <td className="py-3 text-center">{renderPhaseBadge(stats.p5)}</td>
+                          <td className="py-3 text-[11px]">
+                            {(() => {
+                              const eqTagU = (eq.tag || '').trim().toUpperCase();
+                              const eqTwr = activeTwrs.find(
+                                (t) =>
+                                  t.isLatestRevision !== false &&
+                                  (t.equipmentId === eq.id || (t.equipmentTag || '').trim().toUpperCase() === eqTagU)
+                              );
+                              const intLabel = eq.internalTestStatus || 'Not Started';
+                              const conLabel = eq.consultantTestStatus || 'Not Ready';
+                              return (
+                                <div className="space-y-0.5 max-w-[200px]">
+                                  <div className="truncate text-slate-300">
+                                    <span className="text-slate-500">Int:</span> {intLabel}
+                                  </div>
+                                  <div className="truncate text-slate-300">
+                                    <span className="text-slate-500">Con:</span> {conLabel}
+                                  </div>
+                                  <div className="truncate font-mono text-[10px] text-cyan-400">
+                                    {eqTwr ? `TWR Rev ${eqTwr.revisionNumber}: ${eqTwr.approvalStatus}` : 'TWR: Not Uploaded'}
+                                  </div>
+                                </div>
+                              );
+                            })()}
+                          </td>
                           <td className="py-3 text-center">
                             <div className="flex flex-col items-center">
                               <span className="font-mono font-bold text-white text-xs">{stats.progressPercent}%</span>
@@ -500,14 +634,14 @@ export const ReportsManager: React.FC = () => {
                           <td className="py-3 text-right">
                             <span
                               className={`rounded-full px-2.5 py-1 text-[10px] font-bold uppercase ${
-                                stats.overallStatus === 'Completed–Pass'
+                                eq.overallCommissioningStatus === 'Fully Passed & Closed' || stats.overallStatus === 'Completed–Pass'
                                   ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                                  : stats.overallStatus === 'In Testing'
+                                  : stats.overallStatus === 'In Testing' || eq.overallCommissioningStatus
                                   ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
                                   : 'bg-slate-800 text-slate-400 border border-slate-700'
                               }`}
                             >
-                              {stats.overallStatus}
+                              {eq.overallCommissioningStatus || stats.overallStatus}
                             </span>
                           </td>
                         </tr>

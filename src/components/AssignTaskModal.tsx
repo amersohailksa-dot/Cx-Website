@@ -28,15 +28,23 @@ import {
   EquipmentItem,
   Priority,
   Project,
+  TestStage,
   User as UserType,
 } from '../types';
 
 interface AssignTaskModalProps {
   onClose: () => void;
   onSuccess: () => void;
+  initialEquipmentId?: string | null;
+  initialTestStage?: TestStage;
 }
 
-export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ onClose, onSuccess }) => {
+export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({
+  onClose,
+  onSuccess,
+  initialEquipmentId,
+  initialTestStage,
+}) => {
   const { broadcastRefresh, selectedProjectId } = useAuth();
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -55,6 +63,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ onClose, onSuc
   const [buildingId, setBuildingId] = useState<string>('');
   const [discipline, setDiscipline] = useState<Discipline>('Mechanical');
   const [equipmentId, setEquipmentId] = useState<string>('');
+  const [testStage, setTestStage] = useState<TestStage>(initialTestStage || 'Internal');
   const [location, setLocation] = useState<string>('');
   const [atpCode, setAtpCode] = useState<'ATP-01' | 'ATP-02' | 'ATP-03' | 'ATP-04' | 'ATP-05'>('ATP-02');
   const [atpSubType, setAtpSubType] = useState<'Cx' | 'TAB'>('Cx');
@@ -120,19 +129,30 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ onClose, onSuc
         setUsers(uList.filter((u) => u.active));
         setChecklists(cList);
 
+        const preselectedEq = initialEquipmentId
+          ? eqList.find((e) => e.id === initialEquipmentId)
+          : undefined;
+
         const initialProj =
-          selectedProjectId && selectedProjectId !== 'All'
+          preselectedEq?.projectId ||
+          (selectedProjectId && selectedProjectId !== 'All'
             ? selectedProjectId
             : pList.length > 0
             ? pList[0].id
-            : '';
+            : '');
         setProjectId(initialProj);
 
-        const matchingBld = bList.filter((b) => !initialProj || b.projectId === initialProj);
-        if (matchingBld.length > 0) {
-          setBuildingId(matchingBld[0].id);
-        } else if (bList.length > 0) {
-          setBuildingId(bList[0].id);
+        if (preselectedEq) {
+          setDiscipline(preselectedEq.discipline);
+          setBuildingId(preselectedEq.buildingId);
+          setEquipmentId(preselectedEq.id);
+        } else {
+          const matchingBld = bList.filter((b) => !initialProj || b.projectId === initialProj);
+          if (matchingBld.length > 0) {
+            setBuildingId(matchingBld[0].id);
+          } else if (bList.length > 0) {
+            setBuildingId(bList[0].id);
+          }
         }
       } catch (err: any) {
         setError(err.message || 'Failed to load options');
@@ -223,7 +243,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ onClose, onSuc
     // Set smart instruction default
     if (!instructions) {
       setInstructions(
-        `Perform ${atpCode} ${atpCode === 'ATP-03' ? `(${atpSubType})` : ''} functional verification on ${selectedEq.tag} (${selectedEq.name}). Verify installation per drawings, record baseline operating measurements, and capture minimum 3 geotagged site photos.`
+        `Perform [${testStage} Test] ${atpCode} ${atpCode === 'ATP-03' ? `(${atpSubType})` : ''} functional verification on ${selectedEq.tag} (${selectedEq.name}). ${testStage === 'Consultant' ? 'Upload signed TWR — Consultant Test document before submitting Pass. ' : ''}Verify installation per drawings, record baseline operating measurements, and capture minimum 3 geotagged site photos.`
       );
     }
 
@@ -292,6 +312,14 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ onClose, onSuc
     const selectedProj = projects.find((p) => p.id === projectId);
     const selectedBld = buildings.find((b) => b.id === buildingId);
 
+    if (
+      testStage === 'Consultant' &&
+      selectedEq?.internalTestStatus !== 'Internal Test — Passed'
+    ) {
+      setError('Internal Test must be Admin Approved as PASS before assigning a Consultant Test for this equipment.');
+      return;
+    }
+
     // If custom checklist, validate items
     if (checklistMode === 'custom') {
       if (!customTitle.trim()) {
@@ -317,6 +345,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ onClose, onSuc
         equipmentName: selectedEq?.name || 'Equipment Unit',
         location: location.trim() || selectedEq?.location || '',
         system: selectedEq?.system || 'MEP System',
+        testStage,
         atpCode,
         atpSubType: atpCode === 'ATP-03' ? atpSubType : undefined,
         casActivityId: casActivityId || undefined,
@@ -327,7 +356,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ onClose, onSuc
         durationMinutes: Number(durationMinutes),
         priority,
         instructions: instructions.trim(),
-        taskTitle: `${selectedEq?.tag || 'EQ'} - ${atpCode} ${atpCode === 'ATP-03' ? `(${atpSubType})` : ''} Testing`,
+        taskTitle: `${selectedEq?.tag || 'EQ'} - ${atpCode} ${atpCode === 'ATP-03' ? `(${atpSubType})` : ''} [${testStage} Test]`,
       };
 
       if (checklistMode === 'custom') {
@@ -470,11 +499,92 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ onClose, onSuc
               )}
               {filteredEquipment.map((eq) => (
                 <option key={eq.id} value={eq.id}>
-                  {eq.tag} • {eq.name} ({eq.system} - {eq.floor})
+                  {eq.tag} • {eq.name} ({eq.system} - {eq.floor}) — Internal: {eq.internalTestStatus || 'Not Started'}
                 </option>
               ))}
             </select>
           </div>
+
+          {/* Two-Stage Testing Workflow Selector: Internal Test vs Consultant Test */}
+          {(() => {
+            const selectedEq = allEquipment.find((e) => e.id === equipmentId);
+            const internalStatus = selectedEq?.internalTestStatus || 'Not Started';
+            const consultantStatus = selectedEq?.consultantTestStatus || 'Not Ready';
+            const consultantUnlocked = internalStatus === 'Internal Test — Passed';
+
+            return (
+              <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-slate-200">
+                    Testing &amp; Approval Stage:
+                  </label>
+                  {selectedEq && (
+                    <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                      <span>Internal: <strong className={consultantUnlocked ? 'text-emerald-400' : 'text-slate-200'}>{internalStatus}</strong></span>
+                      <span aria-hidden="true">·</span>
+                      <span>Consultant: <strong className={consultantUnlocked ? 'text-cyan-300' : 'text-slate-400'}>{consultantStatus}</strong></span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    id="stage-internal-btn"
+                    onClick={() => setTestStage('Internal')}
+                    className={`flex flex-col items-start rounded-xl border p-3 text-left transition-colors ${
+                      testStage === 'Internal'
+                        ? 'border-cyan-500 bg-cyan-500/15 text-white'
+                        : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                    }`}
+                  >
+                    <span className="text-xs font-bold">Stage 1: Internal Test</span>
+                    <span className="mt-0.5 text-[11px] text-slate-400">
+                      Team commissioning verification prior to consultant witness inspection.
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    id="stage-consultant-btn"
+                    onClick={() => setTestStage('Consultant')}
+                    className={`flex flex-col items-start rounded-xl border p-3 text-left transition-colors ${
+                      testStage === 'Consultant'
+                        ? consultantUnlocked
+                          ? 'border-indigo-400 bg-indigo-500/15 text-white'
+                          : 'border-amber-500/70 bg-amber-500/10 text-amber-200'
+                        : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                    }`}
+                  >
+                    <span className="text-xs font-bold">Stage 2: Consultant Test (TWR Required)</span>
+                    <span className="mt-0.5 text-[11px] text-slate-400">
+                      Requires Internal Test — Passed and mandatory TWR document attachment.
+                    </span>
+                  </button>
+                </div>
+
+                {testStage === 'Consultant' && selectedEq && !consultantUnlocked && (
+                  <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+                    <ShieldAlert className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <strong>Consultant Stage Locked:</strong> Current Internal Test status is{' '}
+                      <span className="font-mono underline">{internalStatus}</span>. Admin must approve Internal Test as{' '}
+                      <strong>Pass</strong> before Consultant Testing can be assigned.
+                    </div>
+                  </div>
+                )}
+
+                {testStage === 'Consultant' && selectedEq && consultantUnlocked && (
+                  <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+                    <span>
+                      Internal Test passed — unit is <strong>Ready for Inspection — Consultant</strong>. Technician will be required to upload <strong>TWR — Consultant Test</strong> before submitting Pass.
+                    </span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Equipment Exact Location Field */}
           <div>
@@ -862,11 +972,16 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ onClose, onSuc
             type="button"
             id="create-assignment-submit-btn"
             onClick={handleSubmit}
-            disabled={submitting || !equipmentId}
-            className="flex items-center space-x-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 px-5 py-2 text-xs font-bold text-white shadow-lg shadow-cyan-500/25 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 transition-all"
+            disabled={
+              submitting ||
+              !equipmentId ||
+              (testStage === 'Consultant' &&
+                allEquipment.find((e) => e.id === equipmentId)?.internalTestStatus !== 'Internal Test — Passed')
+            }
+            className="flex items-center space-x-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 px-5 py-2 text-xs font-bold text-white shadow-lg shadow-cyan-500/25 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 transition-all whitespace-nowrap shrink-0"
           >
             <Plus className="h-4 w-4" />
-            <span>{submitting ? 'Issuing Task...' : 'Issue Task to Team Member'}</span>
+            <span>{submitting ? 'Issuing Task...' : `Issue ${testStage} Task`}</span>
           </button>
         </div>
       </div>

@@ -1,5 +1,3 @@
-import { doc, setDoc } from 'firebase/firestore';
-import { db } from '../services/firebase';
 import { api } from '../services/api';
 import { ThemeName } from '../types';
 
@@ -284,30 +282,10 @@ export function initThemeAndPreferences(): void {
 export async function saveUserThemePermanently(userId: string, themeName: ThemeName): Promise<void> {
   if (!userId) return;
 
-  // 1. Immediately apply theme visually and update local state
+  // 1. Immediately apply theme visually and update local preference
   applyTheme(themeName);
 
-  // 2. Update existing user document in Firestore: /users/{userId}
-  try {
-    const userRef = doc(db, 'users', userId);
-    await setDoc(userRef, { theme: themeName }, { merge: true });
-  } catch (err) {
-    console.warn('[Firestore] Notice updating theme in users collection:', err);
-  }
-
-  // 3. Update existing userSettings document in Firestore: /userSettings/{userId}
-  try {
-    const settingsRef = doc(db, 'userSettings', userId);
-    await setDoc(
-      settingsRef,
-      { userId, theme: themeName, updatedAt: new Date().toISOString() },
-      { merge: true }
-    );
-  } catch (err) {
-    console.warn('[Firestore] Notice updating theme in userSettings collection:', err);
-  }
-
-  // 4. Update server database state so Express memory & backup file stay synchronized
+  // 2. Persist through backend API (updates server state, durable store, and Firestore via server quota guard)
   try {
     await api.updateUserSettings({ theme: themeName });
   } catch (err) {

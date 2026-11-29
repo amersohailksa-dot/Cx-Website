@@ -27,6 +27,37 @@ export type TaskStatus =
   | 'Cancelled'
   | 'Archived';
 
+export type TestStage = 'Internal' | 'Consultant';
+
+export type InternalTestStatus =
+  | 'Not Started'
+  | 'Assigned'
+  | 'In Progress'
+  | 'Submitted for Internal Review'
+  | 'Internal Test — Passed'
+  | 'Internal Test — Failed'
+  | 'Returned for Correction'
+  | 'Retest Required';
+
+export type ConsultantTestStatus =
+  | 'Not Ready'
+  | 'Ready for Inspection — Consultant'
+  | 'Assigned'
+  | 'In Progress'
+  | 'Submitted for Consultant Review'
+  | 'Consultant Test — Passed'
+  | 'Consultant Test — Failed'
+  | 'Returned for Correction'
+  | 'Retest Required';
+
+export type OverallEquipmentStatus =
+  | 'Planned'
+  | 'Internal Testing'
+  | 'Ready for Inspection — Consultant'
+  | 'Consultant Testing'
+  | 'Fully Passed & Closed'
+  | 'Failed';
+
 export interface User {
   id: string;
   email: string;
@@ -150,6 +181,12 @@ export interface EquipmentItem {
   passedPhases?: number;
   totalPhases?: number;
   progressPercent?: number;
+  internalTestStatus?: InternalTestStatus;
+  consultantTestStatus?: ConsultantTestStatus;
+  overallCommissioningStatus?: OverallEquipmentStatus;
+  latestTwrDocumentId?: string;
+  latestTwrFileName?: string;
+  latestTwrRevision?: number;
   createdAt: string;
 }
 
@@ -263,6 +300,10 @@ export interface TaskAssignment {
   compliedAt?: string;
   complianceNotes?: string;
   attachments?: Attachment[];
+  testStage?: TestStage;
+  linkedInternalAssignmentId?: string;
+  latestTwrDocumentId?: string;
+  submissionRevisionCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -295,6 +336,11 @@ export interface TestExecution {
   proposedResult: 'Pass' | 'Fail' | 'Reschedule';
   photos: Attachment[]; // Minimum 3 site photos required
   documents: Attachment[];
+  testStage?: TestStage;
+  testDate?: string;
+  testTime?: string;
+  twrDocumentId?: string;
+  submissionRevisionNumber?: number;
   submittedAt?: string;
 }
 
@@ -305,13 +351,117 @@ export interface AdminApproval {
   equipmentId: string;
   adminUserId: string;
   adminName: string;
-  decision: 'Approve–Pass' | 'Approve–Fail' | 'Reschedule' | 'Return for Correction';
+  testStage?: TestStage;
+  decision:
+    | 'Approve–Pass'
+    | 'Approve–Fail'
+    | 'Reschedule'
+    | 'Return for Correction'
+    | 'Request Retest';
   remarks: string;
   failureReason?: string;
   correctiveAction?: string;
   retestAssignmentId?: string;
   newScheduledDate?: string;
+  twrDocumentId?: string;
   approvedAt: string;
+}
+
+export interface TWRDocument {
+  id: string;
+  projectId: string;
+  projectName: string;
+  buildingName?: string;
+  discipline: DisciplineType | string;
+  system?: string;
+  equipmentId: string;
+  equipmentName: string;
+  equipmentTag: string;
+  atpCode?: ATPCode | string;
+  testType: 'Consultant Test';
+  assignmentId: string;
+  internalTestRecordId?: string;
+  consultantTestRecordId?: string;
+  uploadedByUserId: string;
+  uploadedByName: string;
+  uploadedAt: string;
+  originalFileName: string;
+  storedFilePath: string;
+  logicalFolderPath: string;
+  storageBackend: 'firebase-storage' | 'firestore-blob' | 'local-file';
+  fileType: string;
+  fileSizeBytes: number;
+  revisionNumber: number;
+  isLatestRevision: boolean;
+  approvalStatus:
+    | 'Uploaded — Pending Submission'
+    | 'Submitted for Consultant Review'
+    | 'Consultant Test — Passed'
+    | 'Consultant Test — Failed'
+    | 'Returned for Correction'
+    | 'Retest Required';
+  adminReviewerId?: string;
+  adminReviewerName?: string;
+  approvalDateTime?: string;
+  remarks?: string;
+}
+
+export interface TestSubmissionRevision {
+  id: string;
+  testStage: TestStage;
+  revisionNumber: number;
+  assignmentId: string;
+  executionId: string;
+  equipmentId: string;
+  equipmentTag: string;
+  projectId: string;
+  submittedByUserId: string;
+  submittedByName: string;
+  submittedAt: string;
+  testDate: string;
+  testTime: string;
+  proposedResult: 'Pass' | 'Fail' | 'Reschedule';
+  remarks: string;
+  measurementsSummary?: string;
+  checklistResponses: ChecklistResponseValue[];
+  photos: Attachment[];
+  documents: Attachment[];
+  twrDocumentId?: string;
+  twrFileName?: string;
+  twrRevisionNumber?: number;
+  approvalStatus:
+    | 'Pending Review'
+    | 'Approved Pass'
+    | 'Approved Fail'
+    | 'Returned for Correction'
+    | 'Retest Requested'
+    | 'Rescheduled';
+  adminDecision?: string;
+  adminReviewerId?: string;
+  adminReviewerName?: string;
+  adminRemarks?: string;
+  reviewedAt?: string;
+}
+
+export interface EquipmentHistoryEntry {
+  id: string;
+  equipmentId: string;
+  equipmentTag: string;
+  projectId: string;
+  assignmentId?: string;
+  testStage?: TestStage;
+  action: string;
+  previousStatus?: string;
+  newStatus?: string;
+  performedByUserId: string;
+  performedByName: string;
+  performedByRole: UserRole | 'system';
+  timestamp: string;
+  remarks?: string;
+  twrDocumentId?: string;
+  twrFileName?: string;
+  twrRevisionNumber?: number;
+  attachmentCount?: number;
 }
 
 export interface NotificationItem {
@@ -368,6 +518,25 @@ export interface DashboardMetrics {
     approvedFail: number;
     completionPercentage: number;
   }[];
+  workflowBreakdown?: {
+    totalEquipment: number;
+    internalAssigned: number;
+    internalInProgress: number;
+    internalPendingReview: number;
+    internalPassed: number;
+    internalFailed: number;
+    internalReturnedOrRetest: number;
+    readyForConsultantInspection: number;
+    consultantAssigned: number;
+    consultantInProgress: number;
+    consultantPendingReview: number;
+    consultantPassed: number;
+    consultantFailed: number;
+    consultantReturnedOrRetest: number;
+    twrUploadedPendingApproval: number;
+    twrApprovedCount: number;
+    fullyPassedAndClosed: number;
+  };
 }
 
 /**

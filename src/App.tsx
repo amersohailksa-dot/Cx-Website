@@ -18,16 +18,26 @@ import { TeamDashboard } from './components/TeamDashboard';
 import { TeamManager } from './components/TeamManager';
 import { TaskAssignmentsManager } from './components/TaskAssignmentsManager';
 import { TestExecutionModal } from './components/TestExecutionModal';
+import { TWRRepositoryView } from './components/TWRRepositoryView';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { RealtimeProvider } from './context/RealtimeContext';
-import { NavTab } from './types';
+import { NavTab, TestStage } from './types';
 
 const AppContent: React.FC = () => {
   const { user, isAuthenticated, loading } = useAuth();
-  const [currentTab, setCurrentTab] = useState<NavTab>('dashboard');
+  const [currentTab, setCurrentTab] = useState<NavTab>(() => {
+    const urlTab = new URLSearchParams(window.location.search).get('tab');
+    return urlTab || 'dashboard';
+  });
 
   // Modals & Drawers
-  const [isAssignModalOpen, setIsAssignModalOpen] = useState(false);
+  const [assignModalState, setAssignModalState] = useState<{
+    open: boolean;
+    equipmentId?: string | null;
+    testStage?: TestStage;
+  }>({ open: false });
+  const [selectedEquipmentForViewer, setSelectedEquipmentForViewer] = useState<string | null>(null);
+  const [selectedReviewId, setSelectedReviewId] = useState<string | null>(null);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [executingAssignmentId, setExecutingAssignmentId] = useState<string | null>(null);
 
@@ -68,25 +78,48 @@ const AppContent: React.FC = () => {
             {currentTab === 'dashboard' && (
               <AdminDashboard
                 onNavigate={(tab) => setCurrentTab(tab)}
-                onOpenAssignModal={() => setIsAssignModalOpen(true)}
-                onSelectAssignmentForReview={(asgId) => setCurrentTab('review')}
+                onOpenAssignModal={() => setAssignModalState({ open: true })}
+                onSelectAssignmentForReview={(asgId) => {
+                  setSelectedReviewId(asgId);
+                  setCurrentTab('review');
+                }}
               />
             )}
-            {currentTab === 'review' && <ReviewApprovalsView />}
+            {currentTab === 'review' && (
+              <ReviewApprovalsView
+                initialAssignmentId={selectedReviewId}
+                onClearInitialId={() => setSelectedReviewId(null)}
+              />
+            )}
             {currentTab === 'assign' && (
               <TaskAssignmentsManager
-                onOpenAssignModal={() => setIsAssignModalOpen(true)}
+                onOpenAssignModal={() => setAssignModalState({ open: true })}
                 onOpenExecution={(asgId) => setExecutingAssignmentId(asgId)}
                 onNavigateToReview={() => setCurrentTab('review')}
               />
             )}
             {currentTab === 'equipment' && (
-              <EquipmentViewer onAssignEquipment={(eqId) => setIsAssignModalOpen(true)} />
+              <EquipmentViewer
+                initialEquipmentId={selectedEquipmentForViewer}
+                onClearInitialEquipment={() => setSelectedEquipmentForViewer(null)}
+                onAssignEquipment={(eqId, stage) =>
+                  setAssignModalState({ open: true, equipmentId: eqId, testStage: stage || 'Internal' })
+                }
+              />
+            )}
+            {currentTab === 'twr-repository' && (
+              <TWRRepositoryView
+                onOpenEquipment={(eqId) => {
+                  setSelectedEquipmentForViewer(eqId);
+                  setCurrentTab('equipment');
+                }}
+              />
             )}
             {currentTab === 'cas' && <CASManager />}
             {currentTab === 'schedule' && (
               <ScheduleCalendar
                 onSelectAssignment={(asgId) => {
+                  setSelectedReviewId(asgId);
                   setCurrentTab('review');
                 }}
               />
@@ -121,10 +154,12 @@ const AppContent: React.FC = () => {
       </main>
 
       {/* Admin Task Assignment Modal */}
-      {isAssignModalOpen && (
+      {assignModalState.open && (
         <AssignTaskModal
-          onClose={() => setIsAssignModalOpen(false)}
-          onSuccess={() => setIsAssignModalOpen(false)}
+          initialEquipmentId={assignModalState.equipmentId}
+          initialTestStage={assignModalState.testStage}
+          onClose={() => setAssignModalState({ open: false })}
+          onSuccess={() => setAssignModalState({ open: false })}
         />
       )}
 
@@ -143,6 +178,7 @@ const AppContent: React.FC = () => {
         onClose={() => setIsNotificationsOpen(false)}
         onNavigateToTask={(assignmentId) => {
           if (user.role === 'admin') {
+            setSelectedReviewId(assignmentId);
             setCurrentTab('review');
           } else {
             setExecutingAssignmentId(assignmentId);
