@@ -10,10 +10,15 @@ import {
 } from 'firebase/firestore';
 import { getBytes, getStorage, ref, uploadBytes } from 'firebase/storage';
 import { firebaseApp, firestore, firestoreService } from './firestoreService.js';
-import type { TWRDocument } from '../src/types.js';
+import {
+  buildLogicalPathString,
+  googleDriveService,
+} from './driveService.js';
+import type { ProjectDocument, StorageCompressionSettings, TWRDocument } from '../src/types.js';
 
 const TWR_LOCAL_DIR = path.resolve(process.cwd(), '.data', 'twr_files');
-const BASE64_CHUNK_SIZE = 520 * 1024; // ~520KB per Firestore doc (well within 1MB doc limit)
+const DOC_LOCAL_DIR = path.resolve(process.cwd(), '.data', 'project_documents');
+const BASE64_CHUNK_SIZE = 520 * 1024; // ~520KB per Firestore doc
 
 function sanitizeSegment(segment: string, fallback = 'Unknown'): string {
   const cleaned = (segment || '')
@@ -54,12 +59,129 @@ export function buildLogicalTWRFilePath(params: {
 class TWRStorageService {
   private firebaseStorageAvailable: boolean | null = null;
 
-  private ensureLocalDir(twrId: string): string {
-    const dir = path.join(TWR_LOCAL_DIR, sanitizeSegment(twrId));
+  private ensureDir(baseDir: string, docId: string): string {
+    const dir = path.join(baseDir, sanitizeSegment(docId));
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
     return dir;
+  }
+
+  /**
+   * Unified storage upload:
+   * 1. Attempts live Google Drive upload into structured hierarchy when Drive client is connected.
+   * 2. Always saves durable local cache copy for instant serving & offline resilience.
+   * 3. Falls back to Firestore chunk store when Drive is awaiting Admin OAuth/service-account sign-in (marking driveSyncPending: true).
+   */
+  public async uploadDocumentBinary(params: {
+    docId: string;
+    projectId: string;
+    segments: string[];
+    originalFileName: string;
+    mimeType: string;
+    buffer: Buffer;
+    description?: string;
+    explicitDriveToken?: string;
+    storageConfig?: Partial<StorageCompressionSettings>;
+    legacyDir?: boolean;
+  }): Promise<{
+    storedFilePath: string;
+    logicalFolderPath: string;
+    storageBackend: 'google-drive' | 'firebase-storage' | 'firestore-blob' | 'local-file';
+    googleDriveFileId?: string;
+    googleDriveFolderId?: string;
+    googleDriveFolderPath?: string;
+    googleDriveWebViewLink?: string;
+    googleDriveAccountEmail?: string;
+    driveSyncPending: boolean;
+  }> {
+    const safeFileName = sanitizeSegment(params.originalFileName, 'document.bin');
+    const logicalFolderPath = buildLogicalPathString(params.segments);
+    const baseDir = params.legacyDir ? TWR_LOCAL_DIR : DOC_LOCAL_DIR;
+    const localSavedPath = path.join(this.ensureDir(baseDir, params.docId), safeFileName);
+
+    try {
+      fs.writeFileSync(localSavedPath, params.buffer);
+    } catch (err) {
+      console.warn('[Storage] Local cache write notice:', (err as Error).message);
+    }
+
+    // 1. Primary Cloud Storage: Google Drive (tac.cmsdoc@gmail.com)
+    const driveClient = googleDriveService.getDriveClient(params.explicitDriveToken);
+    if (driveClient) {
+      try {
+        const driveRes = await googleDriveService.uploadFile({
+          buffer: params.buffer,
+          fileName: safeFileName,
+          mimeType: params.mimeType || 'application/octet-stream',
+          segments: params.segments,
+          projectId: params.projectId,
+          description: params.description,
+          explicitToken: params.explicitDriveToken,
+          config: params.storageConfig,
+        });
+
+        return {
+          storedFilePath: `gdrive://${driveRes.googleDriveFileId}`,
+          logicalFolderPath: driveRes.googleDriveFolderPath,
+          storageBackend: 'google-drive',
+          googleDriveFileId: driveRes.googleDriveFileId,
+          googleDriveFolderId: driveRes.googleDriveFolderId,
+          googleDriveFolderPath: driveRes.googleDriveFolderPath,
+          googleDriveWebViewLink: driveRes.googleDriveWebViewLink,
+          googleDriveAccountEmail: driveRes.accountEmail,
+          driveSyncPending: false,
+        };
+      } catch (err: any) {
+        console.warn('[GoogleDrive] Upload failed, falling back to durable store with driveSyncPending=true:', err?.message || err);
+      }
+    }
+
+    // 2. Fallback Firestore blob chunks (small/medium files within quota) + durable local cache
+    if (!firestoreService.isWriteQuotaPaused() && params.buffer.length <= 4 * 1024 * 1024) {
+      const base64 = params.buffer.toString('base64');
+      const totalChunks = Math.max(1, Math.ceil(base64.length / BASE64_CHUNK_SIZE));
+      let allFirestoreOk = true;
+      for (let i = 0; i < totalChunks; i++) {
+        const chunkId = `twrchunk_${params.docId}_${i}`;
+        const slice = base64.slice(i * BASE64_CHUNK_SIZE, (i + 1) * BASE64_CHUNK_SIZE);
+        const ok = await firestoreService.safeSetDoc(
+          doc(firestore, 'equipmentChunks', chunkId),
+          {
+            id: chunkId,
+            recordType: 'TWRFileChunk',
+            twrId: params.docId,
+            chunkIndex: i,
+            totalChunks,
+            mimeType: params.mimeType,
+            originalFileName: safeFileName,
+            dataBase64: slice,
+            updatedAt: new Date().toISOString(),
+          },
+          `uploadDocChunk:${chunkId}`
+        );
+        if (!ok) {
+          allFirestoreOk = false;
+          break;
+        }
+      }
+
+      if (allFirestoreOk) {
+        return {
+          storedFilePath: `firestore://equipmentChunks/twrchunk_${params.docId}_0..${totalChunks - 1}`,
+          logicalFolderPath,
+          storageBackend: 'firestore-blob',
+          driveSyncPending: true,
+        };
+      }
+    }
+
+    return {
+      storedFilePath: localSavedPath,
+      logicalFolderPath,
+      storageBackend: 'local-file',
+      driveSyncPending: true,
+    };
   }
 
   public async uploadTWRBinary(params: {
@@ -75,24 +197,20 @@ class TWRStorageService {
     const { twrId, logicalFilePath, originalFileName, mimeType, buffer } = params;
     const safeFileName = sanitizeSegment(originalFileName, 'twr.pdf');
 
-    const localSavedPath = path.join(this.ensureLocalDir(twrId), safeFileName);
+    const localSavedPath = path.join(this.ensureDir(TWR_LOCAL_DIR, twrId), safeFileName);
     try {
       fs.writeFileSync(localSavedPath, buffer);
     } catch (err) {
       console.warn('[TWRStorage] Could not write local cache:', err);
     }
 
-    // Attempt native Firebase Storage first (unless already probed unavailable in this process)
     if (this.firebaseStorageAvailable !== false) {
       try {
         const storage = getStorage(firebaseApp);
         const storageRef = ref(storage, logicalFilePath);
         await uploadBytes(storageRef, buffer, {
           contentType: mimeType || 'application/pdf',
-          customMetadata: {
-            twrId,
-            originalFileName,
-          },
+          customMetadata: { twrId, originalFileName },
         });
         this.firebaseStorageAvailable = true;
         return {
@@ -101,14 +219,9 @@ class TWRStorageService {
         };
       } catch (err: any) {
         this.firebaseStorageAvailable = false;
-        console.warn(
-          '[TWRStorage] Firebase Storage bucket unavailable; persisting TWR binary chunks to Cloud Firestore / durable local store:',
-          err?.code || err?.message || err
-        );
       }
     }
 
-    // Cloud Firestore durable chunk persistence (uses authorized equipmentChunks collection + quota guard)
     const base64 = buffer.toString('base64');
     const totalChunks = Math.max(1, Math.ceil(base64.length / BASE64_CHUNK_SIZE));
     let allFirestoreOk = true;
@@ -149,97 +262,137 @@ class TWRStorageService {
     };
   }
 
-  public async readTWRBinary(twrDoc: TWRDocument): Promise<Buffer | null> {
-    const safeFileName = sanitizeSegment(twrDoc.originalFileName, 'twr.pdf');
+  public async readBinaryByMetadata(
+    record: {
+      id: string;
+      originalFileName: string;
+      storedFilePath?: string;
+      storageBackend?: string;
+      googleDriveFileId?: string;
+    },
+    explicitDriveToken?: string
+  ): Promise<Buffer | null> {
+    const safeFileName = sanitizeSegment(record.originalFileName, 'document.bin');
 
-    // 1. Try Firebase Storage if stored there
-    if (twrDoc.storageBackend === 'firebase-storage' && twrDoc.storedFilePath) {
+    // 1. Check local cache dirs first for zero-latency preview/download, OR Google Drive if missing
+    const candidateDirs = [
+      path.join(DOC_LOCAL_DIR, sanitizeSegment(record.id), safeFileName),
+      path.join(TWR_LOCAL_DIR, sanitizeSegment(record.id), safeFileName),
+    ];
+    if (record.storedFilePath && !record.storedFilePath.startsWith('gdrive://') && !record.storedFilePath.startsWith('firestore://')) {
+      candidateDirs.push(record.storedFilePath);
+    }
+
+    // If stored in Google Drive, try Drive first when explicit/server token exists, or fall back to local cache
+    if (record.googleDriveFileId) {
       try {
-        const storage = getStorage(firebaseApp);
-        const storageRef = ref(storage, twrDoc.storedFilePath);
-        const bytes = await getBytes(storageRef);
-        return Buffer.from(bytes);
+        const buf = await googleDriveService.downloadFile(record.googleDriveFileId, explicitDriveToken);
+        if (buf && buf.length > 0) {
+          // Warm local cache
+          try {
+            const cacheDir = this.ensureDir(DOC_LOCAL_DIR, record.id);
+            fs.writeFileSync(path.join(cacheDir, safeFileName), buf);
+          } catch {}
+          return buf;
+        }
       } catch (err) {
-        console.warn('[TWRStorage] Firebase Storage read fallback:', err);
+        console.warn('[Storage] Google Drive stream fallback to cache:', (err as Error).message);
       }
     }
 
-    // 2. Try local disk cache
-    const localPath = path.join(TWR_LOCAL_DIR, sanitizeSegment(twrDoc.id), safeFileName);
-    if (fs.existsSync(localPath)) {
-      return fs.readFileSync(localPath);
+    for (const p of candidateDirs) {
+      if (p && fs.existsSync(p)) {
+        return fs.readFileSync(p);
+      }
     }
 
-    // 3. Reconstruct from Cloud Firestore chunks
+    // Legacy Firebase Storage
+    if (record.storageBackend === 'firebase-storage' && record.storedFilePath) {
+      try {
+        const storage = getStorage(firebaseApp);
+        const storageRef = ref(storage, record.storedFilePath);
+        const bytes = await getBytes(storageRef);
+        return Buffer.from(bytes);
+      } catch {}
+    }
+
+    // Reconstruct from Firestore chunks
     try {
       const q = query(
         collection(firestore, 'equipmentChunks'),
         where('recordType', '==', 'TWRFileChunk'),
-        where('twrId', '==', twrDoc.id)
+        where('twrId', '==', record.id)
       );
       const snap = await getDocs(q);
-      if (snap.empty) {
-        // Fallback single-doc lookup for index-0
-        const firstDoc = await getDoc(doc(firestore, 'equipmentChunks', `twrchunk_${twrDoc.id}_0`));
-        if (!firstDoc.exists()) return null;
+      if (!snap.empty) {
+        const chunks = snap.docs
+          .map((d) => d.data())
+          .sort((a, b) => Number(a.chunkIndex || 0) - Number(b.chunkIndex || 0));
+        const base64 = chunks.map((c) => c.dataBase64 || '').join('');
+        const buf = Buffer.from(base64, 'base64');
+        try {
+          const dir = this.ensureDir(DOC_LOCAL_DIR, record.id);
+          fs.writeFileSync(path.join(dir, safeFileName), buf);
+        } catch {}
+        return buf;
+      }
+
+      const firstDoc = await getDoc(doc(firestore, 'equipmentChunks', `twrchunk_${record.id}_0`));
+      if (firstDoc.exists()) {
         const firstData = firstDoc.data();
         const total = Number(firstData.totalChunks || 1);
         const parts: string[] = [firstData.dataBase64 || ''];
         for (let i = 1; i < total; i++) {
-          const nextSnap = await getDoc(doc(firestore, 'equipmentChunks', `twrchunk_${twrDoc.id}_${i}`));
-          if (nextSnap.exists()) {
-            parts.push(nextSnap.data().dataBase64 || '');
-          }
+          const nextSnap = await getDoc(doc(firestore, 'equipmentChunks', `twrchunk_${record.id}_${i}`));
+          if (nextSnap.exists()) parts.push(nextSnap.data().dataBase64 || '');
         }
         const buf = Buffer.from(parts.join(''), 'base64');
-        const dir = this.ensureLocalDir(twrDoc.id);
-        fs.writeFileSync(path.join(dir, safeFileName), buf);
+        try {
+          const dir = this.ensureDir(DOC_LOCAL_DIR, record.id);
+          fs.writeFileSync(path.join(dir, safeFileName), buf);
+        } catch {}
         return buf;
       }
-
-      const chunks = snap.docs
-        .map((d) => d.data())
-        .sort((a, b) => Number(a.chunkIndex || 0) - Number(b.chunkIndex || 0));
-      const base64 = chunks.map((c) => c.dataBase64 || '').join('');
-      const buf = Buffer.from(base64, 'base64');
-
-      // Rehydrate local cache
-      try {
-        const dir = this.ensureLocalDir(twrDoc.id);
-        fs.writeFileSync(path.join(dir, safeFileName), buf);
-      } catch {}
-
-      return buf;
     } catch (err) {
-      console.error('[TWRStorage] Failed reading TWR binary from Firestore:', err);
-      return null;
+      console.warn('[Storage] Firestore chunk read notice:', (err as Error).message);
     }
+
+    return null;
   }
 
-  public async deleteTWRBinary(twrId: string): Promise<void> {
-    try {
-      const dir = path.join(TWR_LOCAL_DIR, sanitizeSegment(twrId));
-      if (fs.existsSync(dir)) {
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
-    } catch {}
+  public async readTWRBinary(twrDoc: TWRDocument, explicitDriveToken?: string): Promise<Buffer | null> {
+    return this.readBinaryByMetadata(twrDoc, explicitDriveToken);
+  }
+
+  public async readProjectDocumentBinary(docRec: ProjectDocument, explicitDriveToken?: string): Promise<Buffer | null> {
+    return this.readBinaryByMetadata(docRec, explicitDriveToken);
+  }
+
+  public async deleteTWRBinary(docId: string): Promise<void> {
+    for (const base of [TWR_LOCAL_DIR, DOC_LOCAL_DIR]) {
+      try {
+        const dir = path.join(base, sanitizeSegment(docId));
+        if (fs.existsSync(dir)) {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      } catch {}
+    }
 
     if (firestoreService.isWriteQuotaPaused()) return;
     try {
       const q = query(
         collection(firestore, 'equipmentChunks'),
         where('recordType', '==', 'TWRFileChunk'),
-        where('twrId', '==', twrId)
+        where('twrId', '==', docId)
       );
       const snap = await getDocs(q);
       for (const d of snap.docs) {
-        await firestoreService.safeDeleteDoc(d.ref, `deleteTWRChunk:${d.id}`);
+        await firestoreService.safeDeleteDoc(d.ref, `deleteChunk:${d.id}`);
       }
-    } catch (err) {
-      // fallback: delete chunk 0 directly if composite query requires index
+    } catch {
       await firestoreService.safeDeleteDoc(
-        doc(firestore, 'equipmentChunks', `twrchunk_${twrId}_0`),
-        `deleteTWRChunk0:${twrId}`
+        doc(firestore, 'equipmentChunks', `twrchunk_${docId}_0`),
+        `deleteChunk0:${docId}`
       );
     }
   }

@@ -4,6 +4,7 @@ import { AssignTaskModal } from './components/AssignTaskModal';
 import { AuditLogViewer } from './components/AuditLogViewer';
 import { CASManager } from './components/CASManager';
 import { ChecklistsManager } from './components/ChecklistsManager';
+import { DocumentCenter } from './components/DocumentCenter';
 import { EquipmentViewer } from './components/EquipmentViewer';
 import { Header } from './components/Header';
 import { LoginView } from './components/LoginView';
@@ -21,7 +22,7 @@ import { TestExecutionModal } from './components/TestExecutionModal';
 import { TWRRepositoryView } from './components/TWRRepositoryView';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { RealtimeProvider } from './context/RealtimeContext';
-import { NavTab, TestStage } from './types';
+import { ATPCode, ATPSubType, NavTab, TestStage } from './types';
 
 const AppContent: React.FC = () => {
   const { user, isAuthenticated, loading } = useAuth();
@@ -35,6 +36,8 @@ const AppContent: React.FC = () => {
     open: boolean;
     equipmentId?: string | null;
     testStage?: TestStage;
+    atpCode?: ATPCode;
+    atpSubType?: ATPSubType;
   }>({ open: false });
   const [selectedEquipmentForViewer, setSelectedEquipmentForViewer] = useState<string | null>(null);
   const [selectedReviewId, setSelectedReviewId] = useState<string | null>(null);
@@ -102,8 +105,14 @@ const AppContent: React.FC = () => {
               <EquipmentViewer
                 initialEquipmentId={selectedEquipmentForViewer}
                 onClearInitialEquipment={() => setSelectedEquipmentForViewer(null)}
-                onAssignEquipment={(eqId, stage) =>
-                  setAssignModalState({ open: true, equipmentId: eqId, testStage: stage || 'Internal' })
+                onAssignEquipment={(eqId, stage, code, subType) =>
+                  setAssignModalState({
+                    open: true,
+                    equipmentId: eqId,
+                    testStage: stage || 'Internal',
+                    atpCode: code,
+                    atpSubType: subType,
+                  })
                 }
               />
             )}
@@ -115,6 +124,7 @@ const AppContent: React.FC = () => {
                 }}
               />
             )}
+            {currentTab === 'documents' && <DocumentCenter />}
             {currentTab === 'cas' && <CASManager />}
             {currentTab === 'schedule' && (
               <ScheduleCalendar
@@ -140,6 +150,7 @@ const AppContent: React.FC = () => {
               />
             )}
             {currentTab === 'equipment' && <EquipmentViewer />}
+            {currentTab === 'documents' && <DocumentCenter />}
             {currentTab === 'schedule' && (
               <ScheduleCalendar
                 onSelectAssignment={(asgId) => {
@@ -158,6 +169,8 @@ const AppContent: React.FC = () => {
         <AssignTaskModal
           initialEquipmentId={assignModalState.equipmentId}
           initialTestStage={assignModalState.testStage}
+          initialAtpCode={assignModalState.atpCode}
+          initialAtpSubType={assignModalState.atpSubType}
           onClose={() => setAssignModalState({ open: false })}
           onSuccess={() => setAssignModalState({ open: false })}
         />

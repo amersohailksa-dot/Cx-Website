@@ -3,6 +3,7 @@ import path from 'path';
 import {
   AdminApproval,
   ATPCode,
+  ATPStageWorkflowState,
   ATPSubType,
   AuditLogEntry,
   BuildingArea,
@@ -12,12 +13,21 @@ import {
   DashboardMetrics,
   Discipline,
   DisciplineType,
+  DocumentAnalyticsSummary,
+  DocumentCategory,
+  DocumentRevisionRecord,
+  DocumentSectionType,
+  DriveConnectionStatus,
+  DriveFolderRecord,
   EquipmentHistoryEntry,
   EquipmentItem,
+  formatATPStageLabel,
   InternalTestStatus,
   NotificationItem,
   OverallEquipmentStatus,
   Project,
+  ProjectDocument,
+  StorageCompressionSettings,
   SystemSettings,
   TWRDocument,
   TaskAssignment,
@@ -30,11 +40,23 @@ import {
   UserSettings,
   ThemeName,
 } from '../src/types.js';
+import {
+  computeEquipmentATPStageWorkflowMap,
+  getATPStageState,
+} from '../src/utils/atpStageWorkflow.js';
 import { hashPassword } from './crypto.js';
 import { MEP_EQUIPMENT_LEGEND } from './mepLegend.js';
 import { realtimeHub } from './realtime.js';
 import { firestoreService } from './firestoreService.js';
 import { buildLogicalTWRFilePath, twrStorageService } from './twrStorage.js';
+import { DEFAULT_STORAGE_CONFIG, processFileWithSmartCompression } from './compressionService.js';
+import {
+  buildDriveFolderSegments,
+  buildLogicalPathString,
+  DESIGNATED_DRIVE_ACCOUNT,
+  formatAtpDriveFolderName,
+  googleDriveService,
+} from './driveService.js';
 
 export function normalizeTag(tag?: string): string {
   if (!tag) return '';
@@ -67,6 +89,7 @@ interface DatabaseSchema {
   pendingDeletedTwrIds?: string[];
   pendingDeletedSubmissionIds?: string[];
   pendingDeletedNotificationIds?: string[];
+  pendingDeletedDocumentIds?: string[];
   pendingUpsertAssignmentIds?: string[];
   users: User[];
   userCredentials: Record<string, string>; // userId -> password_hash
@@ -82,6 +105,9 @@ interface DatabaseSchema {
   executions: TestExecution[];
   approvals: AdminApproval[];
   twrDocuments?: TWRDocument[];
+  projectDocuments?: ProjectDocument[];
+  documentRevisions?: DocumentRevisionRecord[];
+  driveFolders?: DriveFolderRecord[];
   testSubmissions?: TestSubmissionRevision[];
   equipmentHistory?: EquipmentHistoryEntry[];
   notifications: NotificationItem[];
@@ -102,6 +128,7 @@ class DatabaseService {
     pendingDeletedTwrIds: [],
     pendingDeletedSubmissionIds: [],
     pendingDeletedNotificationIds: [],
+    pendingDeletedDocumentIds: [],
     pendingUpsertAssignmentIds: [],
     users: [],
     userCredentials: {},
@@ -116,6 +143,9 @@ class DatabaseService {
     executions: [],
     approvals: [],
     twrDocuments: [],
+    projectDocuments: [],
+    documentRevisions: [],
+    driveFolders: [],
     testSubmissions: [],
     equipmentHistory: [],
     notifications: [],
@@ -181,6 +211,7 @@ class DatabaseService {
         const deletedTwrSet = new Set(localData?.pendingDeletedTwrIds || []);
         const deletedSubSet = new Set(localData?.pendingDeletedSubmissionIds || []);
         const deletedNotifSet = new Set(localData?.pendingDeletedNotificationIds || []);
+        const deletedDocSet = new Set(localData?.pendingDeletedDocumentIds || []);
         const upsertAsgSet = new Set(localData?.pendingUpsertAssignmentIds || []);
 
         const filteredProjects = (firestoreData.projects || []).filter((p) => !deletedProjSet.has(p.id));
@@ -202,6 +233,33 @@ class DatabaseService {
         }
         const mergedAssignments = Array.from(asgMap.values());
 
+        // Merge projectDocuments & documentRevisions (preserving any local entries not yet flushed when Firestore quota was paused)
+        const docMap = new Map<string, ProjectDocument>();
+        for (const d of firestoreData.projectDocuments || []) {
+          if (!deletedDocSet.has(d.id) && !deletedProjSet.has(d.projectId)) {
+            docMap.set(d.id, d);
+          }
+        }
+        for (const d of localData?.projectDocuments || []) {
+          if (!deletedDocSet.has(d.id) && !deletedProjSet.has(d.projectId) && !docMap.has(d.id)) {
+            docMap.set(d.id, d);
+          }
+        }
+        const revMap = new Map<string, DocumentRevisionRecord>();
+        for (const r of firestoreData.documentRevisions || []) {
+          revMap.set(r.id, r);
+        }
+        for (const r of localData?.documentRevisions || []) {
+          if (!revMap.has(r.id)) revMap.set(r.id, r);
+        }
+        const folderMap = new Map<string, DriveFolderRecord>();
+        for (const f of firestoreData.driveFolders || []) {
+          folderMap.set(f.pathKey, f);
+        }
+        for (const f of localData?.driveFolders || []) {
+          if (!folderMap.has(f.pathKey)) folderMap.set(f.pathKey, f);
+        }
+
         this.db = {
           isInitialized: true,
           pendingDeletedAssignmentIds: Array.from(deletedAsgSet),
@@ -211,6 +269,7 @@ class DatabaseService {
           pendingDeletedTwrIds: Array.from(deletedTwrSet),
           pendingDeletedSubmissionIds: Array.from(deletedSubSet),
           pendingDeletedNotificationIds: Array.from(deletedNotifSet),
+          pendingDeletedDocumentIds: Array.from(deletedDocSet),
           pendingUpsertAssignmentIds: Array.from(upsertAsgSet).filter((id) => !deletedAsgSet.has(id)),
           users: firestoreData.users && firestoreData.users.length > 0 ? firestoreData.users : (localData?.users || []),
           userCredentials: { ...(localData?.userCredentials || {}), ...(firestoreData.userCredentials || {}) },
@@ -232,6 +291,9 @@ class DatabaseService {
           twrDocuments: (firestoreData.twrDocuments || []).filter(
             (t) => !deletedTwrSet.has(t.id) && !deletedAsgSet.has(t.assignmentId) && !deletedProjSet.has(t.projectId)
           ),
+          projectDocuments: Array.from(docMap.values()),
+          documentRevisions: Array.from(revMap.values()),
+          driveFolders: Array.from(folderMap.values()),
           testSubmissions: (firestoreData.testSubmissions || []).filter(
             (s) => !deletedSubSet.has(s.id) && !deletedAsgSet.has(s.assignmentId) && !deletedProjSet.has(s.projectId)
           ),
@@ -248,6 +310,7 @@ class DatabaseService {
         // Fallback to local disk ONLY when Cloud Firestore is offline or completely uninitialized
         this.db = {
           isInitialized: true,
+          pendingDeletedDocumentIds: localData.pendingDeletedDocumentIds || [],
           users: localData.users || [],
           userCredentials: localData.userCredentials || {},
           userSettings: localData.userSettings || {},
@@ -262,6 +325,9 @@ class DatabaseService {
           executions: localData.executions || [],
           approvals: localData.approvals || [],
           twrDocuments: localData.twrDocuments || [],
+          projectDocuments: localData.projectDocuments || [],
+          documentRevisions: localData.documentRevisions || [],
+          driveFolders: localData.driveFolders || [],
           testSubmissions: localData.testSubmissions || [],
           equipmentHistory: localData.equipmentHistory || [],
           notifications: localData.notifications || [],
@@ -286,6 +352,9 @@ class DatabaseService {
       if (!this.db.executions) this.db.executions = [];
       if (!this.db.approvals) this.db.approvals = [];
       if (!this.db.twrDocuments) this.db.twrDocuments = [];
+      if (!this.db.projectDocuments) this.db.projectDocuments = [];
+      if (!this.db.documentRevisions) this.db.documentRevisions = [];
+      if (!this.db.driveFolders) this.db.driveFolders = [];
       if (!this.db.testSubmissions) this.db.testSubmissions = [];
       if (!this.db.equipmentHistory) this.db.equipmentHistory = [];
       if (!this.db.notifications) this.db.notifications = [];
@@ -293,6 +362,19 @@ class DatabaseService {
       if (!this.db.userSettings) this.db.userSettings = {};
       if (!this.db.activeSessions) this.db.activeSessions = {};
       if (!this.db.isInitialized) this.db.isInitialized = true;
+
+      // Hydrate Google Drive folder registry cache and persist newly created Drive folders
+      googleDriveService.hydrateFolders(this.db.driveFolders, (record) => {
+        if (!this.db.driveFolders) this.db.driveFolders = [];
+        const existingIdx = this.db.driveFolders.findIndex((f) => f.pathKey === record.pathKey);
+        if (existingIdx >= 0) {
+          this.db.driveFolders[existingIdx] = record;
+        } else {
+          this.db.driveFolders.push(record);
+        }
+        this.persistLocalOnly();
+        firestoreService.saveDriveFolder(record).catch(() => {});
+      });
 
       // Bidirectional theme synchronization across user records and userSettings
       for (const u of this.db.users) {
@@ -338,6 +420,7 @@ class DatabaseService {
       | 'pendingDeletedTwrIds'
       | 'pendingDeletedSubmissionIds'
       | 'pendingDeletedNotificationIds'
+      | 'pendingDeletedDocumentIds'
       | 'pendingUpsertAssignmentIds',
     id: string
   ) {
@@ -357,6 +440,7 @@ class DatabaseService {
       | 'pendingDeletedTwrIds'
       | 'pendingDeletedSubmissionIds'
       | 'pendingDeletedNotificationIds'
+      | 'pendingDeletedDocumentIds'
       | 'pendingUpsertAssignmentIds',
     id: string
   ) {
@@ -425,6 +509,13 @@ class DatabaseService {
       if (firestoreService.isWriteQuotaPaused()) break;
       if (await firestoreService.deleteNotification(id)) {
         this.removePendingId('pendingDeletedNotificationIds', id);
+        changed = true;
+      }
+    }
+    for (const id of [...(this.db.pendingDeletedDocumentIds || [])]) {
+      if (firestoreService.isWriteQuotaPaused()) break;
+      if (await firestoreService.deleteProjectDocument(id)) {
+        this.removePendingId('pendingDeletedDocumentIds', id);
         changed = true;
       }
     }
@@ -1698,31 +1789,27 @@ class DatabaseService {
     const testStage: TestStage = (data as any).testStage === 'Consultant' ? 'Consultant' : 'Internal';
     const resolvedProjectId = data.projectId || prj?.id || 'prj-01';
 
-    // Stage gate validation: Consultant Test cannot be assigned unless Internal Test is Admin Approved Pass
+    // Stage gate validation: Consultant Test cannot be assigned unless THAT EXACT ATP stage's Internal Test is Admin Approved Pass
     let linkedInternalAssignmentId: string | undefined = (data as any).linkedInternalAssignmentId;
     if (testStage === 'Consultant') {
-      const targetEq = eq || this.db.equipment.find(
-        (e) => e.projectId === resolvedProjectId && tagsMatch(e.tag, equipmentTag)
+      const stageUnlock = this.getATPStageUnlockStatus(
+        resolvedProjectId,
+        data.equipmentId || equipmentTag,
+        data.atpCode,
+        data.atpSubType || null,
+        equipmentTag
       );
-      const eqStatusSnapshot = targetEq
-        ? this.computeEquipmentTwoStageStatus(targetEq)
-        : null;
-      if (!eqStatusSnapshot || eqStatusSnapshot.internalTestStatus !== 'Internal Test — Passed') {
+      const stageState = stageUnlock.stageState;
+      const stageLabel = formatATPStageLabel(data.atpCode, data.atpSubType);
+
+      if (!stageState || !stageState.consultantUnlocked) {
         throw new Error(
-          `Cannot assign Consultant Test for ${equipmentTag}: Internal Test must first be submitted and Admin-Approved as PASS (equipment must be "Ready for Inspection — Consultant").`
+          stageState?.consultantUnlockReason ||
+            `Cannot assign Consultant Test for ${equipmentTag} (${stageLabel}): Internal Test for ${stageLabel} must first be submitted and Admin-Approved as PASS.`
         );
       }
       if (!linkedInternalAssignmentId) {
-        const latestPassedInternal = this.db.assignments
-          .filter(
-            (a) =>
-              (!resolvedProjectId || !a.projectId || a.projectId === resolvedProjectId) &&
-              (a.equipmentId === data.equipmentId || tagsMatch(a.equipmentTag, equipmentTag)) &&
-              (a.testStage || 'Internal') === 'Internal' &&
-              ['Completed–Pass', 'Completed - Pass', 'Approved Pass', 'Passed', 'Completed'].includes(a.status)
-          )
-          .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())[0];
-        linkedInternalAssignmentId = latestPassedInternal?.id;
+        linkedInternalAssignmentId = stageState.internalAssignmentId;
       }
     }
 
@@ -1953,6 +2040,7 @@ class DatabaseService {
             c.activeAssignmentId === asg.id ||
             ((c.equipmentTag || '').trim().toUpperCase() === eqTag &&
               c.atpCode === asg.atpCode &&
+              (c.atpSubType || null) === (asg.atpSubType || null) &&
               (!asg.projectId || !c.projectId || c.projectId === asg.projectId))
         );
 
@@ -1965,6 +2053,7 @@ class DatabaseService {
                 other.id === cas.activeAssignmentId ||
                 ((other.equipmentTag || '').trim().toUpperCase() === eqTag &&
                   other.atpCode === cas.atpCode &&
+                  (other.atpSubType || null) === (cas.atpSubType || null) &&
                   (!other.projectId || !cas.projectId || other.projectId === cas.projectId)))
           );
 
@@ -1999,6 +2088,57 @@ class DatabaseService {
     return asg;
   }
 
+  public computeEquipmentATPStageWorkflowMap(eq: EquipmentItem): Record<string, ATPStageWorkflowState> {
+    return computeEquipmentATPStageWorkflowMap(
+      eq,
+      this.db.assignments,
+      this.db.approvals,
+      this.db.twrDocuments || []
+    );
+  }
+
+  public getATPStageUnlockStatus(
+    projectId: string | undefined,
+    equipmentIdOrTag: string,
+    atpCode: ATPCode,
+    atpSubType?: ATPSubType | null,
+    fallbackTag?: string
+  ): {
+    equipment: EquipmentItem | null;
+    stageMap: Record<string, ATPStageWorkflowState>;
+    stageState: ATPStageWorkflowState | undefined;
+  } {
+    const targetTag = fallbackTag || equipmentIdOrTag;
+    const eq =
+      this.db.equipment.find(
+        (e) =>
+          (!projectId || !e.projectId || e.projectId === projectId) &&
+          (e.id === equipmentIdOrTag || tagsMatch(e.tag, targetTag))
+      ) ||
+      this.db.equipment.find((e) => e.id === equipmentIdOrTag || tagsMatch(e.tag, targetTag)) ||
+      null;
+
+    const syntheticEq: EquipmentItem = eq || {
+      id: equipmentIdOrTag,
+      projectId: projectId || '',
+      buildingId: '',
+      equipmentTypeId: '',
+      tag: targetTag,
+      name: targetTag,
+      serialNumber: '',
+      discipline: 'Mechanical',
+      system: '',
+      location: '',
+      status: 'Planned',
+      atpPhases: ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'],
+      createdAt: new Date().toISOString(),
+    };
+
+    const stageMap = this.computeEquipmentATPStageWorkflowMap(syntheticEq);
+    const stageState = getATPStageState(stageMap, atpCode, atpSubType || null);
+    return { equipment: eq, stageMap, stageState };
+  }
+
   public computeEquipmentTwoStageStatus(eq: EquipmentItem): {
     internalTestStatus: InternalTestStatus;
     consultantTestStatus: ConsultantTestStatus;
@@ -2006,6 +2146,7 @@ class DatabaseService {
     latestTwrDocumentId?: string;
     latestTwrFileName?: string;
     latestTwrRevision?: number;
+    atpStageWorkflowMap: Record<string, ATPStageWorkflowState>;
   } {
     const eqTag = (eq.tag || '').trim().toUpperCase();
     const eqAssignments = this.db.assignments
@@ -2016,6 +2157,9 @@ class DatabaseService {
           a.status !== 'Cancelled'
       )
       .sort((a, b) => new Date(b.updatedAt || b.createdAt).getTime() - new Date(a.updatedAt || a.createdAt).getTime());
+
+    const atpStageWorkflowMap = this.computeEquipmentATPStageWorkflowMap(eq);
+    const stages = Object.values(atpStageWorkflowMap);
 
     const internalAsgs = eqAssignments.filter((a) => (a.testStage || 'Internal') === 'Internal');
     const consultantAsgs = eqAssignments.filter((a) => a.testStage === 'Consultant');
@@ -2033,7 +2177,7 @@ class DatabaseService {
       const hasAssigned = activeInternal.some(
         (a) => a.status === 'Assigned' || a.status === 'Accepted' || a.status === 'Rescheduled'
       );
-      const hasAnyPassed = internalAsgs.some((a) => isPassStatus(a.status));
+      const hasAnyUnlocked = stages.some((s) => s.consultantUnlocked);
       const latestInternal = internalAsgs[0];
 
       if (hasSubmitted) {
@@ -2046,7 +2190,7 @@ class DatabaseService {
         internalTestStatus = 'In Progress';
       } else if (hasAssigned) {
         internalTestStatus = 'Assigned';
-      } else if (hasAnyPassed || (latestInternal && isPassStatus(latestInternal.status))) {
+      } else if (hasAnyUnlocked) {
         internalTestStatus = 'Internal Test — Passed';
       } else if (latestInternal && latestInternal.status === 'Retest Required') {
         internalTestStatus = 'Retest Required';
@@ -2057,10 +2201,15 @@ class DatabaseService {
       }
     }
 
+    const anyStageUnlocked = stages.some((s) => s.consultantUnlocked);
+    const anyStageReadyForConsultant = stages.some(
+      (s) => s.consultantUnlocked && s.consultantStatus === 'Ready for Inspection — Consultant'
+    );
+
     let consultantTestStatus: ConsultantTestStatus = 'Not Ready';
-    if (internalTestStatus === 'Internal Test — Passed') {
+    if (anyStageUnlocked || consultantAsgs.length > 0) {
       if (consultantAsgs.length === 0) {
-        consultantTestStatus = 'Ready for Inspection — Consultant';
+        consultantTestStatus = anyStageUnlocked ? 'Ready for Inspection — Consultant' : 'Not Ready';
       } else {
         const activeConsultant = consultantAsgs.filter((a) => a.active !== false);
         const hasSubmitted = activeConsultant.some((a) => a.status === 'Submitted for Review');
@@ -2083,23 +2232,43 @@ class DatabaseService {
           consultantTestStatus = 'In Progress';
         } else if (hasAssigned) {
           consultantTestStatus = 'Assigned';
+        } else if (anyStageReadyForConsultant) {
+          consultantTestStatus = 'Ready for Inspection — Consultant';
         } else if (hasAnyPassed || (latestConsultant && isPassStatus(latestConsultant.status))) {
           consultantTestStatus = 'Consultant Test — Passed';
         } else if (latestConsultant && latestConsultant.status === 'Retest Required') {
           consultantTestStatus = 'Retest Required';
         } else if (latestConsultant && latestConsultant.status === 'Failed') {
           consultantTestStatus = 'Consultant Test — Failed';
-        } else {
+        } else if (anyStageUnlocked) {
           consultantTestStatus = 'Ready for Inspection — Consultant';
         }
       }
     }
 
+    const phases =
+      eq.atpPhases && eq.atpPhases.length > 0
+        ? eq.atpPhases
+        : ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'];
+
+    const allRequiredPhasesConsultantPassed =
+      phases.length > 0 &&
+      phases.every((phase) => {
+        if (phase === 'ATP-03') {
+          const cx = atpStageWorkflowMap['ATP-03:Cx'];
+          const tab = atpStageWorkflowMap['ATP-03:TAB'];
+          const plain = atpStageWorkflowMap['ATP-03'];
+          return (
+            cx?.consultantStatus === 'Consultant Test — Passed' ||
+            tab?.consultantStatus === 'Consultant Test — Passed' ||
+            plain?.consultantStatus === 'Consultant Test — Passed'
+          );
+        }
+        return atpStageWorkflowMap[phase]?.consultantStatus === 'Consultant Test — Passed';
+      });
+
     let overallCommissioningStatus: OverallEquipmentStatus = 'Planned';
-    if (
-      internalTestStatus === 'Internal Test — Passed' &&
-      consultantTestStatus === 'Consultant Test — Passed'
-    ) {
+    if (allRequiredPhasesConsultantPassed && consultantTestStatus === 'Consultant Test — Passed') {
       overallCommissioningStatus = 'Fully Passed & Closed';
     } else if (
       internalTestStatus === 'Internal Test — Failed' ||
@@ -2108,10 +2277,12 @@ class DatabaseService {
       overallCommissioningStatus = 'Failed';
     } else if (
       consultantAsgs.length > 0 &&
-      internalTestStatus === 'Internal Test — Passed'
+      ['Assigned', 'In Progress', 'Submitted for Consultant Review', 'Returned for Correction', 'Retest Required'].includes(
+        consultantTestStatus
+      )
     ) {
       overallCommissioningStatus = 'Consultant Testing';
-    } else if (consultantTestStatus === 'Ready for Inspection — Consultant') {
+    } else if (anyStageReadyForConsultant) {
       overallCommissioningStatus = 'Ready for Inspection — Consultant';
     } else if (internalAsgs.length > 0) {
       overallCommissioningStatus = 'Internal Testing';
@@ -2133,6 +2304,7 @@ class DatabaseService {
       latestTwrDocumentId: latestTwr?.id,
       latestTwrFileName: latestTwr?.originalFileName,
       latestTwrRevision: latestTwr?.revisionNumber,
+      atpStageWorkflowMap,
     };
   }
 
@@ -2207,6 +2379,7 @@ class DatabaseService {
     eq.latestTwrDocumentId = twoStage.latestTwrDocumentId;
     eq.latestTwrFileName = twoStage.latestTwrFileName;
     eq.latestTwrRevision = twoStage.latestTwrRevision;
+    eq.atpStageWorkflowMap = twoStage.atpStageWorkflowMap;
 
     // Overall Equipment Status rule:
     // Equipment CANNOT be marked overall 'Passed' until BOTH Internal Test AND Consultant Test are Admin Approved Pass!
@@ -2277,6 +2450,7 @@ class DatabaseService {
         c.activeAssignmentId === asg.id ||
         (tagsMatch(c.equipmentTag, asg.equipmentTag) &&
           c.atpCode === asg.atpCode &&
+          (c.atpSubType || null) === (asg.atpSubType || null) &&
           (!asg.projectId || !c.projectId || c.projectId === asg.projectId))
     );
 
@@ -2290,6 +2464,7 @@ class DatabaseService {
             other.id === cas.activeAssignmentId ||
             (tagsMatch(other.equipmentTag, cas.equipmentTag) &&
               other.atpCode === cas.atpCode &&
+              (other.atpSubType || null) === (cas.atpSubType || null) &&
               (!other.projectId || !cas.projectId || other.projectId === cas.projectId)))
       );
 
@@ -2567,14 +2742,22 @@ class DatabaseService {
       (e) => (e.id === asg.equipmentId || tagsMatch(e.tag, asg.equipmentTag)) && (!asg.projectId || e.projectId === asg.projectId)
     );
 
-    // Stage 2 Gate & Mandatory TWR Validation for Consultant Test
+    // Stage 2 Gate & Mandatory TWR Validation for Consultant Test (Strictly Per-ATP-Stage)
     let linkedTwr: TWRDocument | undefined;
     if (stage === 'Consultant') {
-      if (eqOnSubmit) {
-        const twoStage = this.computeEquipmentTwoStageStatus(eqOnSubmit);
-        if (twoStage.internalTestStatus !== 'Internal Test — Passed') {
-          throw new Error('Cannot submit Consultant Test: Internal Test must be Admin Approved as PASS first.');
-        }
+      const { stageState } = this.getATPStageUnlockStatus(
+        asg.projectId,
+        asg.equipmentId || asg.equipmentTag,
+        asg.atpCode,
+        asg.atpSubType || null,
+        asg.equipmentTag
+      );
+      const stageLabel = formatATPStageLabel(asg.atpCode, asg.atpSubType);
+      if (!stageState || !stageState.consultantUnlocked) {
+        throw new Error(
+          stageState?.consultantUnlockReason ||
+            `Cannot submit Consultant Test for ${asg.equipmentTag} (${stageLabel}): Internal Test for ${stageLabel} must be Admin Approved as PASS first.`
+        );
       }
 
       const candidateTwrId = data.twrDocumentId || asg.latestTwrDocumentId;
@@ -2583,13 +2766,17 @@ class DatabaseService {
           (t) =>
             (candidateTwrId && t.id === candidateTwrId) ||
             t.assignmentId === asg.id ||
-            (t.equipmentId === asg.equipmentId && t.isLatestRevision)
+            (t.projectId === asg.projectId &&
+              (t.equipmentId === asg.equipmentId || tagsMatch(t.equipmentTag, asg.equipmentTag)) &&
+              (!t.atpCode || t.atpCode === asg.atpCode) &&
+              (!asg.atpSubType || !t.atpSubType || t.atpSubType === asg.atpSubType) &&
+              t.isLatestRevision)
         )
         .sort((a, b) => (b.revisionNumber || 0) - (a.revisionNumber || 0))[0];
 
       if (data.proposedResult === 'Pass' && !linkedTwr) {
         throw new Error(
-          'TWR — Consultant Test document upload is mandatory before submitting a Consultant Test as Pass.'
+          `TWR — Consultant Test document upload is mandatory before submitting ${stageLabel} Consultant Test as Pass.`
         );
       }
     }
@@ -2693,6 +2880,7 @@ class DatabaseService {
       linkedTwr.approvalStatus = 'Submitted for Consultant Review';
       asg.latestTwrDocumentId = linkedTwr.id;
       firestoreService.saveTWRDocument(linkedTwr).catch(() => {});
+      this.syncLinkedProjectDocumentStatus(linkedTwr);
       realtimeHub.broadcast('twr:updated', { twr: linkedTwr });
     }
 
@@ -2800,7 +2988,7 @@ class DatabaseService {
         (!asg.projectId || !e.projectId || e.projectId === asg.projectId)
     );
 
-    // Find linked TWR document (if Consultant Test)
+    // Find linked TWR document (if Consultant Test, scoped strictly to this ATP stage)
     let linkedTwr: TWRDocument | undefined;
     if (stage === 'Consultant') {
       linkedTwr = (this.db.twrDocuments || [])
@@ -2808,7 +2996,12 @@ class DatabaseService {
           (t) =>
             (asg.latestTwrDocumentId && t.id === asg.latestTwrDocumentId) ||
             t.assignmentId === asg.id ||
-            (eq && t.equipmentId === eq.id && t.isLatestRevision)
+            (eq &&
+              t.projectId === asg.projectId &&
+              (t.equipmentId === eq.id || tagsMatch(t.equipmentTag, asg.equipmentTag)) &&
+              (!t.atpCode || t.atpCode === asg.atpCode) &&
+              (!asg.atpSubType || !t.atpSubType || t.atpSubType === asg.atpSubType) &&
+              t.isLatestRevision)
         )
         .sort((a, b) => (b.revisionNumber || 0) - (a.revisionNumber || 0))[0];
     }
@@ -2848,11 +3041,19 @@ class DatabaseService {
         throw new Error('This task has already been officially approved as PASS and completed. It cannot be approved again.');
       }
       if (stage === 'Consultant') {
-        if (eq) {
-          const snapshot = this.computeEquipmentTwoStageStatus(eq);
-          if (snapshot.internalTestStatus !== 'Internal Test — Passed') {
-            throw new Error('Cannot approve Consultant Test as Pass: Internal Test has not been Admin Approved as PASS.');
-          }
+        const { stageState } = this.getATPStageUnlockStatus(
+          asg.projectId,
+          asg.equipmentId || asg.equipmentTag,
+          asg.atpCode,
+          asg.atpSubType || null,
+          asg.equipmentTag
+        );
+        const stageLabel = formatATPStageLabel(asg.atpCode, asg.atpSubType);
+        if (!stageState || !stageState.consultantUnlocked) {
+          throw new Error(
+            stageState?.consultantUnlockReason ||
+              `Cannot approve Consultant Test as Pass for ${stageLabel}: Internal Test for ${stageLabel} has not been Admin Approved as PASS.`
+          );
         }
         if (!linkedTwr) {
           throw new Error('Cannot approve Consultant Test as Pass: Mandatory TWR — Consultant Test document has not been uploaded.');
@@ -2888,11 +3089,19 @@ class DatabaseService {
         linkedTwr.approvalDateTime = now;
         linkedTwr.remarks = data.remarks;
         firestoreService.saveTWRDocument(linkedTwr).catch(() => {});
+        this.syncLinkedProjectDocumentStatus(linkedTwr);
         realtimeHub.broadcast('twr:updated', { twr: linkedTwr });
       }
 
-      // Recompute equipment two-stage status (automatically moves to Ready for Inspection — Consultant after Internal Pass, or Fully Passed & Closed after Consultant Pass)
+      // Record approval BEFORE recomputing equipment stage workflow so approvalsByAsg reflects this approval!
+      this.db.approvals.push(approval);
+
+      // Recompute equipment two-stage status & per-ATP-stage unlock map
       const updatedEq = this.recomputeEquipmentStatus(asg.equipmentId || asg.equipmentTag, asg.projectId);
+      const stageLabel = formatATPStageLabel(asg.atpCode, asg.atpSubType);
+      const unlockedStage = updatedEq?.atpStageWorkflowMap
+        ? getATPStageState(updatedEq.atpStageWorkflowMap, asg.atpCode, asg.atpSubType || null)
+        : undefined;
 
       this.recordEquipmentHistory({
         equipmentId: asg.equipmentId,
@@ -2900,32 +3109,32 @@ class DatabaseService {
         projectId: asg.projectId,
         assignmentId: asg.id,
         testStage: stage,
-        action: `${stage} Test Approved — Pass`,
+        action: `${stage} Test Approved — Pass (${stageLabel})`,
         previousStatus: prevStatus,
         newStatus: stage === 'Internal' ? 'Internal Test — Passed' : 'Consultant Test — Passed',
         performedByUserId: adminUser.id,
         performedByName: adminUser.fullName,
         performedByRole: adminUser.role,
-        remarks: data.remarks || `${stage} Test approved as PASS`,
+        remarks: data.remarks || `${stage} Test (${stageLabel}) approved as PASS`,
         twrDocumentId: linkedTwr?.id,
         twrFileName: linkedTwr?.originalFileName,
         twrRevisionNumber: linkedTwr?.revisionNumber,
       });
 
-      if (stage === 'Internal' && updatedEq?.consultantTestStatus === 'Ready for Inspection — Consultant') {
+      if (stage === 'Internal' && unlockedStage?.consultantUnlocked) {
         this.recordEquipmentHistory({
           equipmentId: asg.equipmentId,
           equipmentTag: asg.equipmentTag,
           projectId: asg.projectId,
           assignmentId: asg.id,
           testStage: 'Consultant',
-          action: 'Ready for Inspection — Consultant',
+          action: `Ready for Inspection — Consultant (${stageLabel})`,
           previousStatus: 'Not Ready',
           newStatus: 'Ready for Inspection — Consultant',
           performedByUserId: adminUser.id,
           performedByName: adminUser.fullName,
           performedByRole: adminUser.role,
-          remarks: 'Automatically unlocked for Consultant Inspection after Internal Test Admin Pass approval.',
+          remarks: `Unlocked Consultant Testing ONLY for ${stageLabel} after Internal Test Admin Pass approval.`,
         });
       } else if (stage === 'Consultant' && updatedEq?.overallCommissioningStatus === 'Fully Passed & Closed') {
         this.recordEquipmentHistory({
@@ -2940,7 +3149,7 @@ class DatabaseService {
           performedByUserId: adminUser.id,
           performedByName: adminUser.fullName,
           performedByRole: adminUser.role,
-          remarks: 'Both Internal Test and Consultant Test (with TWR) are Admin Approved Pass.',
+          remarks: 'All required ATP stages passed both Internal and Consultant Testing (with TWR).',
           twrDocumentId: linkedTwr?.id,
           twrFileName: linkedTwr?.originalFileName,
           twrRevisionNumber: linkedTwr?.revisionNumber,
@@ -2951,8 +3160,8 @@ class DatabaseService {
       this.notifyUser(
         asg.assignedToUserId,
         `${stage} Test Approved: Pass`,
-        `Your ${stage} Test for ${asg.equipmentTag} (${asg.atpCode}) has been Approved as PASS by ${adminUser.fullName}.${
-          stage === 'Internal' ? ' Equipment is now Ready for Inspection — Consultant.' : ''
+        `Your ${stage} Test for ${asg.equipmentTag} (${stageLabel}) has been Approved as PASS by ${adminUser.fullName}.${
+          stage === 'Internal' ? ` Consultant Testing for ${stageLabel} is now unlocked.` : ''
         }`,
         'approval',
         asg.id
@@ -2999,6 +3208,7 @@ class DatabaseService {
         linkedTwr.approvalDateTime = now;
         linkedTwr.remarks = comment;
         firestoreService.saveTWRDocument(linkedTwr).catch(() => {});
+        this.syncLinkedProjectDocumentStatus(linkedTwr);
         realtimeHub.broadcast('twr:updated', { twr: linkedTwr });
       }
 
@@ -3110,6 +3320,7 @@ class DatabaseService {
         linkedTwr.approvalDateTime = now;
         linkedTwr.remarks = comment;
         firestoreService.saveTWRDocument(linkedTwr).catch(() => {});
+        this.syncLinkedProjectDocumentStatus(linkedTwr);
         realtimeHub.broadcast('twr:updated', { twr: linkedTwr });
       }
       if (exec) {
@@ -3294,6 +3505,7 @@ class DatabaseService {
         linkedTwr.approvalDateTime = now;
         linkedTwr.remarks = comment;
         firestoreService.saveTWRDocument(linkedTwr).catch(() => {});
+        this.syncLinkedProjectDocumentStatus(linkedTwr);
         realtimeHub.broadcast('twr:updated', { twr: linkedTwr });
       }
 
@@ -3327,7 +3539,9 @@ class DatabaseService {
       );
     }
 
-    this.db.approvals.push(approval);
+    if (!this.db.approvals.some((a) => a.id === approval.id)) {
+      this.db.approvals.push(approval);
+    }
     this.logAudit(
       adminUser,
       'APPROVE_DECISION',
@@ -3569,6 +3783,8 @@ class DatabaseService {
       .filter((ap) => removedAsgIds.has(ap.assignmentId) || removedEqIds.has(ap.equipmentId))
       .map((ap) => ap.id);
     const removedTwrs = (this.db.twrDocuments || []).filter((t) => t.projectId === projectId);
+    const removedDocs = (this.db.projectDocuments || []).filter((d) => d.projectId === projectId);
+    const removedDocIds = new Set(removedDocs.map((d) => d.id));
     const removedSubs = (this.db.testSubmissions || []).filter((s) => s.projectId === projectId);
 
     // Record durable tombstones for project and all child assignments/records
@@ -3580,6 +3796,7 @@ class DatabaseService {
     for (const exId of removedExecIds) this.addPendingId('pendingDeletedExecutionIds', exId);
     for (const apId of removedApprIds) this.addPendingId('pendingDeletedApprovalIds', apId);
     for (const twr of removedTwrs) this.addPendingId('pendingDeletedTwrIds', twr.id);
+    for (const docItem of removedDocs) this.addPendingId('pendingDeletedDocumentIds', docItem.id);
     for (const sub of removedSubs) this.addPendingId('pendingDeletedSubmissionIds', sub.id);
 
     // Remove project and all associated records
@@ -3595,6 +3812,11 @@ class DatabaseService {
       (ap) => !removedAsgIds.has(ap.assignmentId) && !removedEqIds.has(ap.equipmentId)
     );
     this.db.twrDocuments = (this.db.twrDocuments || []).filter((t) => t.projectId !== projectId);
+    this.db.projectDocuments = (this.db.projectDocuments || []).filter((d) => d.projectId !== projectId);
+    this.db.documentRevisions = (this.db.documentRevisions || []).filter(
+      (r) => !removedDocIds.has(r.documentId) && !removedDocIds.has(r.documentGroupId)
+    );
+    this.db.driveFolders = (this.db.driveFolders || []).filter((f) => f.projectId !== projectId);
     this.db.testSubmissions = (this.db.testSubmissions || []).filter((s) => s.projectId !== projectId);
     this.db.equipmentHistory = (this.db.equipmentHistory || []).filter((h) => h.projectId !== projectId);
 
@@ -3624,6 +3846,12 @@ class DatabaseService {
         this.removePendingId('pendingDeletedTwrIds', twr.id);
       }
       await twrStorageService.deleteTWRBinary(twr.id).catch(() => {});
+    }
+    for (const docItem of removedDocs) {
+      if (await firestoreService.deleteProjectDocument(docItem.id)) {
+        this.removePendingId('pendingDeletedDocumentIds', docItem.id);
+      }
+      await twrStorageService.deleteTWRBinary(docItem.twrDocumentId || docItem.id).catch(() => {});
     }
     for (const sub of removedSubs) {
       if (await firestoreService.deleteTestSubmission(sub.id)) {
@@ -3758,6 +3986,7 @@ class DatabaseService {
         latestTwrDocumentId: twoStage.latestTwrDocumentId,
         latestTwrFileName: twoStage.latestTwrFileName,
         latestTwrRevision: twoStage.latestTwrRevision,
+        atpStageWorkflowMap: twoStage.atpStageWorkflowMap,
       };
     });
   }
@@ -3922,7 +4151,9 @@ class DatabaseService {
           t.assignmentId === id ||
           (asg.testStage === 'Consultant' &&
             t.projectId === asg.projectId &&
-            (t.equipmentId === asg.equipmentId || tagsMatch(t.equipmentTag, asg.equipmentTag)))
+            (t.equipmentId === asg.equipmentId || tagsMatch(t.equipmentTag, asg.equipmentTag)) &&
+            (!t.atpCode || t.atpCode === asg.atpCode) &&
+            (!asg.atpSubType || !t.atpSubType || t.atpSubType === asg.atpSubType))
       )
       .sort((a, b) => (b.revisionNumber || 0) - (a.revisionNumber || 0));
 
@@ -3987,6 +4218,17 @@ class DatabaseService {
     return list.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
   }
 
+  private syncLinkedProjectDocumentStatus(twr: TWRDocument) {
+    if (!this.db.projectDocuments) return;
+    const linked = this.db.projectDocuments.find((d) => d.twrDocumentId === twr.id);
+    if (linked) {
+      linked.approvalStatus = twr.approvalStatus;
+      linked.updatedAt = new Date().toISOString();
+      firestoreService.saveProjectDocument(linked).catch(() => {});
+      realtimeHub.broadcast('document:updated', { document: linked });
+    }
+  }
+
   public getTWRDocuments(filters?: {
     projectId?: string;
     equipmentName?: string;
@@ -4017,6 +4259,8 @@ class DatabaseService {
           (t.originalFileName || '').toLowerCase().includes(q) ||
           (t.equipmentTag || '').toLowerCase().includes(q) ||
           (t.equipmentName || '').toLowerCase().includes(q) ||
+          (t.twrReferenceNumber || '').toLowerCase().includes(q) ||
+          (t.atpCode || '').toLowerCase().includes(q) ||
           (t.uploadedByName || '').toLowerCase().includes(q)
       );
     }
@@ -4034,6 +4278,37 @@ class DatabaseService {
     return (this.db.twrDocuments || []).find((t) => t.id === twrId) || null;
   }
 
+  private getAllowedProjectIdsForUser(user: User): Set<string> | null {
+    if (user.role === 'admin') return null;
+    const allowed = new Set(
+      [user.primaryProjectId, ...(user.projectIds || [])].filter((id): id is string => Boolean(id))
+    );
+    return allowed.size > 0 ? allowed : null;
+  }
+
+  private validateUploadedFile(originalFileName: string, contentBase64: string, maxMb: number): { buffer: Buffer; safeExt: string } {
+    const rawBase64 = (contentBase64 || '').replace(/^data:[^;]+;base64,/, '');
+    if (!rawBase64) {
+      throw new Error('Empty document file payload.');
+    }
+    const buffer = Buffer.from(rawBase64, 'base64');
+    if (buffer.length === 0) {
+      throw new Error('Invalid or empty document binary.');
+    }
+    const maxBytes = Math.max(5, Math.min(100, maxMb || 25)) * 1024 * 1024;
+    if (buffer.length > maxBytes) {
+      throw new Error(`Document exceeds maximum allowed size of ${maxMb || 25} MB.`);
+    }
+    const allowedExt = /\.(pdf|doc|docx|xls|xlsx|xlsm|ppt|pptx|png|jpg|jpeg|webp|csv|txt)$/i;
+    const match = (originalFileName || '').match(allowedExt);
+    if (!match) {
+      throw new Error(
+        'Unsupported document format. Allowed: PDF, DOC, DOCX, XLS, XLSX, XLSM, PPT, PPTX, PNG, JPG, JPEG, WEBP, CSV, TXT.'
+      );
+    }
+    return { buffer, safeExt: match[1].toLowerCase() };
+  }
+
   public async uploadTWRDocument(
     user: User,
     payload: {
@@ -4042,7 +4317,11 @@ class DatabaseService {
       fileType: string;
       contentBase64: string;
       remarks?: string;
-    }
+      twrReferenceNumber?: string;
+      documentDate?: string;
+      replacesTwrId?: string;
+    },
+    explicitDriveToken?: string
   ): Promise<TWRDocument> {
     const asg = this.db.assignments.find((a) => a.id === payload.assignmentId);
     if (!asg) throw new Error('Consultant Test assignment not found.');
@@ -4055,55 +4334,66 @@ class DatabaseService {
       throw new Error('TWR — Consultant Test documents can only be uploaded for Consultant Test assignments.');
     }
 
-    const eq = this.db.equipment.find(
-      (e) =>
-        (e.id === asg.equipmentId || tagsMatch(e.tag, asg.equipmentTag)) &&
-        (!asg.projectId || !e.projectId || e.projectId === asg.projectId)
+    const { stageState } = this.getATPStageUnlockStatus(
+      asg.projectId,
+      asg.equipmentId || asg.equipmentTag,
+      asg.atpCode,
+      asg.atpSubType || null,
+      asg.equipmentTag
     );
-    if (eq) {
-      const snapshot = this.computeEquipmentTwoStageStatus(eq);
-      if (snapshot.internalTestStatus !== 'Internal Test — Passed') {
-        throw new Error('Internal Test must be Admin Approved as PASS before uploading a Consultant Test TWR.');
-      }
+    const stageLabel = formatATPStageLabel(asg.atpCode, asg.atpSubType);
+    if (!stageState || !stageState.consultantUnlocked) {
+      throw new Error(
+        stageState?.consultantUnlockReason ||
+          `Internal Test for ${stageLabel} must be Admin Approved as PASS before uploading a Consultant Test TWR.`
+      );
     }
 
-    const rawBase64 = (payload.contentBase64 || '').replace(/^data:[^;]+;base64,/, '');
-    if (!rawBase64) {
-      throw new Error('Empty TWR file payload.');
-    }
-    const buffer = Buffer.from(rawBase64, 'base64');
-    if (buffer.length === 0) {
-      throw new Error('Invalid or empty TWR document binary.');
-    }
-    if (buffer.length > 25 * 1024 * 1024) {
-      throw new Error('TWR document exceeds maximum allowed size of 25 MB.');
-    }
-
-    const allowedExt = /\.(pdf|doc|docx|xls|xlsx|png|jpg|jpeg|txt)$/i;
-    if (!allowedExt.test(payload.originalFileName || '')) {
-      throw new Error('Unsupported TWR document format. Please upload PDF, DOC/DOCX, XLS/XLSX, or PNG/JPG.');
-    }
+    const settings = this.getSystemSettings();
+    const storageConfig = settings.storageConfig || DEFAULT_STORAGE_CONFIG;
+    const { buffer, safeExt } = this.validateUploadedFile(
+      payload.originalFileName,
+      payload.contentBase64,
+      storageConfig.maxUploadSizeMb
+    );
 
     if (!this.db.twrDocuments) this.db.twrDocuments = [];
+    if (!this.db.projectDocuments) this.db.projectDocuments = [];
+    if (!this.db.documentRevisions) this.db.documentRevisions = [];
 
-    // Compute revision number across all prior TWR uploads for this equipment & Consultant Test (never deletes prior revisions)
-    const previousForEquipment = this.db.twrDocuments.filter(
+    const previousForStage = this.db.twrDocuments.filter(
       (t) =>
         t.projectId === asg.projectId &&
-        (t.equipmentId === asg.equipmentId || tagsMatch(t.equipmentTag, asg.equipmentTag))
+        (t.equipmentId === asg.equipmentId || tagsMatch(t.equipmentTag, asg.equipmentTag)) &&
+        (!t.atpCode || t.atpCode === asg.atpCode) &&
+        (!asg.atpSubType || !t.atpSubType || t.atpSubType === asg.atpSubType)
     );
-    const maxRev = previousForEquipment.reduce((acc, cur) => Math.max(acc, cur.revisionNumber || 0), 0);
+    const maxRev = previousForStage.reduce((acc, cur) => Math.max(acc, cur.revisionNumber || 0), 0);
     const revisionNumber = maxRev + 1;
+    const previousLatest =
+      (payload.replacesTwrId && this.db.twrDocuments.find((t) => t.id === payload.replacesTwrId)) ||
+      previousForStage.find((t) => t.isLatestRevision);
 
-    for (const prev of previousForEquipment) {
-      if (prev.isLatestRevision) {
-        prev.isLatestRevision = false;
-        firestoreService.saveTWRDocument(prev).catch(() => {});
-      }
-    }
-
+    const project = this.db.projects.find((p) => p.id === asg.projectId);
+    const cas = this.db.casActivities.find((c) => c.id === asg.casActivityId);
     const twrId = `twr-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-    const { folderPath, fullPath, safeFileName } = buildLogicalTWRFilePath({
+    const twrRef =
+      payload.twrReferenceNumber?.trim() ||
+      previousLatest?.twrReferenceNumber ||
+      cas?.activityNumber ||
+      `TWR-${asg.equipmentTag}-${asg.atpCode}`;
+    const atpRef = asg.atpSubType ? `${asg.atpCode}-${asg.atpSubType}` : asg.atpCode;
+    const atpName = cas?.phaseName || asg.checklistTitle || stageLabel;
+    const documentDate = payload.documentDate || new Date().toISOString().split('T')[0];
+
+    const compResult = await processFileWithSmartCompression({
+      buffer,
+      originalFileName: payload.originalFileName,
+      mimeType: payload.fileType || 'application/pdf',
+      config: storageConfig,
+    });
+
+    const { safeFileName } = buildLogicalTWRFilePath({
       projectName: asg.projectName,
       equipmentName: asg.equipmentName,
       equipmentTag: asg.equipmentTag,
@@ -4111,18 +4401,46 @@ class DatabaseService {
       originalFileName: payload.originalFileName,
     });
 
-    const storageResult = await twrStorageService.uploadTWRBinary({
-      twrId,
-      logicalFilePath: fullPath,
-      originalFileName: safeFileName,
-      mimeType: payload.fileType || 'application/pdf',
-      buffer,
+    const driveSegments = buildDriveFolderSegments({
+      rootFolderName: storageConfig.googleDriveRootFolderName,
+      projectCode: project?.code,
+      projectName: project?.name || asg.projectName,
+      sectionType: 'twr',
+      technicianName: asg.assignedToName || user.fullName,
+      testStage: 'Consultant',
+      equipmentName: asg.equipmentName,
+      equipmentTag: asg.equipmentTag,
+      twrReferenceNumber: twrRef,
+      atpName,
+      atpReference: atpRef,
     });
+
+    const storageResult = await twrStorageService.uploadDocumentBinary({
+      docId: twrId,
+      projectId: asg.projectId,
+      segments: driveSegments,
+      originalFileName: safeFileName,
+      mimeType: compResult.mimeType,
+      buffer: compResult.buffer,
+      description: `TWR ${twrRef} Rev ${revisionNumber} for ${asg.equipmentTag} (${stageLabel})`,
+      explicitDriveToken,
+      storageConfig,
+      legacyDir: true,
+    });
+
+    for (const prev of previousForStage) {
+      if (prev.isLatestRevision) {
+        prev.isLatestRevision = false;
+        prev.supersededById = twrId;
+        firestoreService.saveTWRDocument(prev).catch(() => {});
+      }
+    }
 
     const internalExec = this.db.executions.find(
       (e) =>
         e.equipmentId === asg.equipmentId &&
-        (e.assignmentId === asg.linkedInternalAssignmentId || (e.testStage || 'Internal') === 'Internal')
+        (e.assignmentId === asg.linkedInternalAssignmentId ||
+          e.assignmentId === stageState.internalAssignmentId)
     );
     const consultantExec = this.db.executions.find((e) => e.assignmentId === asg.id);
 
@@ -4130,7 +4448,8 @@ class DatabaseService {
     const twrDoc: TWRDocument = {
       id: twrId,
       projectId: asg.projectId,
-      projectName: asg.projectName,
+      projectCode: project?.code,
+      projectName: project?.name || asg.projectName,
       buildingName: asg.buildingName,
       discipline: asg.discipline,
       system: asg.system,
@@ -4138,26 +4457,144 @@ class DatabaseService {
       equipmentName: asg.equipmentName,
       equipmentTag: asg.equipmentTag,
       atpCode: asg.atpCode,
+      atpSubType: asg.atpSubType || null,
+      atpName,
+      atpReference: atpRef,
+      twrReferenceNumber: twrRef,
+      documentDate,
       testType: 'Consultant Test',
       assignmentId: asg.id,
-      internalTestRecordId: internalExec?.id || asg.linkedInternalAssignmentId,
+      internalTestRecordId: internalExec?.id || asg.linkedInternalAssignmentId || stageState.internalAssignmentId,
       consultantTestRecordId: consultantExec?.id,
       uploadedByUserId: user.id,
       uploadedByName: user.fullName,
       uploadedAt: now,
       originalFileName: safeFileName,
       storedFilePath: storageResult.storedFilePath,
-      logicalFolderPath: folderPath,
+      logicalFolderPath: storageResult.logicalFolderPath,
       storageBackend: storageResult.storageBackend,
-      fileType: payload.fileType || 'application/pdf',
-      fileSizeBytes: buffer.length,
+      fileType: compResult.mimeType,
+      fileSizeBytes: compResult.storedFileSize,
+      originalFileSize: compResult.originalFileSize,
+      storedFileSize: compResult.storedFileSize,
+      compressionApplied: compResult.compressionApplied,
+      compressionType: compResult.compressionType,
+      compressionRatio: compResult.compressionRatio,
+      compressionStatus: compResult.compressionStatus,
+      checksumSha256: compResult.checksumSha256,
+      googleDriveFileId: storageResult.googleDriveFileId,
+      googleDriveFolderId: storageResult.googleDriveFolderId,
+      googleDriveFolderPath: storageResult.googleDriveFolderPath,
+      googleDriveWebViewLink: storageResult.googleDriveWebViewLink,
+      googleDriveAccountEmail: storageResult.googleDriveAccountEmail || storageConfig.googleDriveAccountEmail,
+      driveSyncPending: storageResult.driveSyncPending,
       revisionNumber,
       isLatestRevision: true,
+      replacesDocumentId: previousLatest?.id,
       approvalStatus: 'Uploaded — Pending Submission',
       remarks: payload.remarks,
     };
 
+    // Mirror to unified ProjectDocument & Revision History
+    const docId = `doc-${twrId}`;
+    const docGroupId = `grp-twr-${asg.projectId}-${asg.equipmentId || canonicalTag(asg.equipmentTag)}-${asg.atpCode}-${asg.atpSubType || 'std'}`;
+
+    for (const prevDoc of this.db.projectDocuments) {
+      if (prevDoc.sectionType === 'twr' && previousForStage.some((p) => p.id === prevDoc.twrDocumentId) && prevDoc.isLatestRevision) {
+        prevDoc.isLatestRevision = false;
+        prevDoc.supersededById = docId;
+        prevDoc.updatedAt = now;
+        firestoreService.saveProjectDocument(prevDoc).catch(() => {});
+      }
+    }
+    for (const prevRev of this.db.documentRevisions) {
+      if (prevRev.documentGroupId === docGroupId && prevRev.isCurrentLatest) {
+        prevRev.isCurrentLatest = false;
+        firestoreService.saveDocumentRevision(prevRev).catch(() => {});
+      }
+    }
+
+    const mirroredDoc: ProjectDocument = {
+      id: docId,
+      sectionType: 'twr',
+      category: 'TWR Document',
+      projectId: twrDoc.projectId,
+      projectCode: twrDoc.projectCode,
+      projectName: twrDoc.projectName,
+      discipline: twrDoc.discipline,
+      equipmentId: twrDoc.equipmentId,
+      equipmentName: twrDoc.equipmentName,
+      equipmentTag: twrDoc.equipmentTag,
+      atpCode: twrDoc.atpCode,
+      atpSubType: twrDoc.atpSubType,
+      atpName,
+      atpReference: atpRef,
+      testStage: 'Consultant',
+      assignmentId: asg.id,
+      twrDocumentId: twrDoc.id,
+      twrReferenceNumber: twrRef,
+      documentDate,
+      originalFileName: twrDoc.originalFileName,
+      fileType: compResult.mimeType,
+      fileExtension: safeExt,
+      originalFileSize: compResult.originalFileSize,
+      storedFileSize: compResult.storedFileSize,
+      compressionApplied: compResult.compressionApplied,
+      compressionType: compResult.compressionType,
+      compressionRatio: compResult.compressionRatio,
+      compressionStatus: compResult.compressionStatus,
+      checksumSha256: compResult.checksumSha256,
+      storageBackend: storageResult.storageBackend,
+      storedFilePath: storageResult.storedFilePath,
+      logicalFolderPath: storageResult.logicalFolderPath,
+      googleDriveFileId: storageResult.googleDriveFileId,
+      googleDriveFolderId: storageResult.googleDriveFolderId,
+      googleDriveFolderPath: storageResult.googleDriveFolderPath,
+      googleDriveWebViewLink: storageResult.googleDriveWebViewLink,
+      googleDriveAccountEmail: twrDoc.googleDriveAccountEmail,
+      driveSyncPending: storageResult.driveSyncPending,
+      uploadedByUserId: user.id,
+      uploadedByName: user.fullName,
+      uploadedByRole: user.role,
+      uploadedAt: now,
+      updatedAt: now,
+      revisionNumber,
+      isLatestRevision: true,
+      replacesDocumentId: previousLatest ? `doc-${previousLatest.id}` : undefined,
+      approvalStatus: twrDoc.approvalStatus,
+      remarks: payload.remarks,
+    };
+
+    const revRecord: DocumentRevisionRecord = {
+      id: `rev-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      documentGroupId: docGroupId,
+      documentId: docId,
+      revisionNumber,
+      originalFileName: twrDoc.originalFileName,
+      fileType: compResult.mimeType,
+      originalFileSize: compResult.originalFileSize,
+      storedFileSize: compResult.storedFileSize,
+      compressionApplied: compResult.compressionApplied,
+      compressionType: compResult.compressionType,
+      compressionRatio: compResult.compressionRatio,
+      compressionStatus: compResult.compressionStatus,
+      storageBackend: storageResult.storageBackend,
+      storedFilePath: storageResult.storedFilePath,
+      logicalFolderPath: storageResult.logicalFolderPath,
+      googleDriveFileId: storageResult.googleDriveFileId,
+      googleDriveFolderId: storageResult.googleDriveFolderId,
+      googleDriveFolderPath: storageResult.googleDriveFolderPath,
+      googleDriveWebViewLink: storageResult.googleDriveWebViewLink,
+      uploadedByUserId: user.id,
+      uploadedByName: user.fullName,
+      uploadedAt: now,
+      changeReason: payload.replacesTwrId ? `Replaced TWR Rev ${(previousLatest?.revisionNumber || revisionNumber - 1)}` : payload.remarks || 'Initial TWR Upload',
+      isCurrentLatest: true,
+    };
+
     this.db.twrDocuments.unshift(twrDoc);
+    this.db.projectDocuments.unshift(mirroredDoc);
+    this.db.documentRevisions.unshift(revRecord);
     asg.latestTwrDocumentId = twrDoc.id;
     asg.updatedAt = now;
     if (consultantExec) {
@@ -4178,7 +4615,7 @@ class DatabaseService {
       performedByUserId: user.id,
       performedByName: user.fullName,
       performedByRole: user.role,
-      remarks: `Uploaded ${safeFileName} (${(buffer.length / 1024).toFixed(1)} KB) to ${folderPath}`,
+      remarks: `Uploaded ${safeFileName} (${(compResult.storedFileSize / 1024).toFixed(1)} KB, ${compResult.compressionType}) to ${storageResult.logicalFolderPath}`,
       twrDocumentId: twrDoc.id,
       twrFileName: twrDoc.originalFileName,
       twrRevisionNumber: revisionNumber,
@@ -4190,15 +4627,1070 @@ class DatabaseService {
       'UPLOAD_TWR',
       'TWRDocument',
       twrDoc.id,
-      `Uploaded TWR Rev ${revisionNumber} (${safeFileName}) for ${asg.equipmentTag}`
+      `Uploaded TWR Rev ${revisionNumber} (${safeFileName}, Ref: ${twrRef}) for ${asg.equipmentTag} -> ${storageResult.logicalFolderPath}`
     );
 
     this.persist();
     await firestoreService.saveTWRDocument(twrDoc);
+    await firestoreService.saveProjectDocument(mirroredDoc);
+    await firestoreService.saveDocumentRevision(revRecord);
     await this.syncAssignmentToFirestore(asg);
 
     realtimeHub.broadcast('twr:uploaded', { twr: twrDoc, assignment: asg });
+    realtimeHub.broadcast('document:created', { document: mirroredDoc, revision: revRecord });
     return twrDoc;
+  }
+
+  public async replaceTWRDocument(
+    user: User,
+    twrId: string,
+    payload: {
+      originalFileName: string;
+      fileType: string;
+      contentBase64: string;
+      remarks?: string;
+      twrReferenceNumber?: string;
+      documentDate?: string;
+    },
+    explicitDriveToken?: string
+  ): Promise<TWRDocument> {
+    const existingTwr = this.getTWRDocumentById(twrId);
+    if (!existingTwr) throw new Error('TWR document not found.');
+    if (user.role !== 'admin' && existingTwr.uploadedByUserId !== user.id) {
+      const asg = this.db.assignments.find((a) => a.id === existingTwr.assignmentId);
+      if (!asg || asg.assignedToUserId !== user.id) {
+        throw new Error('Unauthorized to replace this TWR document.');
+      }
+    }
+    return this.uploadTWRDocument(
+      user,
+      {
+        assignmentId: existingTwr.assignmentId,
+        originalFileName: payload.originalFileName,
+        fileType: payload.fileType,
+        contentBase64: payload.contentBase64,
+        remarks: payload.remarks || `Replacement for Rev ${existingTwr.revisionNumber} (${existingTwr.originalFileName})`,
+        twrReferenceNumber: payload.twrReferenceNumber || existingTwr.twrReferenceNumber,
+        documentDate: payload.documentDate || existingTwr.documentDate,
+        replacesTwrId: existingTwr.id,
+      },
+      explicitDriveToken
+    );
+  }
+
+  // ==========================================
+  // Unified Google Drive Document Center, Smart Compression & Revision Management
+  // ==========================================
+  public getProjectDocuments(
+    user: User,
+    filters?: {
+      sectionType?: DocumentSectionType | 'All';
+      category?: string;
+      projectId?: string;
+      discipline?: string;
+      atpCode?: string;
+      testStage?: string;
+      equipmentTag?: string;
+      uploadedBy?: string;
+      search?: string;
+      latestOnly?: boolean;
+    }
+  ): ProjectDocument[] {
+    let list = [...(this.db.projectDocuments || [])].filter((d) => !d.deleted);
+
+    const allowedProjects = this.getAllowedProjectIdsForUser(user);
+    if (allowedProjects) {
+      list = list.filter((d) => allowedProjects.has(d.projectId));
+    }
+
+    if (filters?.sectionType && filters.sectionType !== 'All') {
+      list = list.filter((d) => d.sectionType === filters.sectionType);
+    }
+    if (filters?.category && filters.category !== 'All') {
+      list = list.filter((d) => d.category === filters.category);
+    }
+    if (filters?.projectId && filters.projectId !== 'All') {
+      list = list.filter((d) => d.projectId === filters.projectId);
+    }
+    if (filters?.discipline && filters.discipline !== 'All') {
+      list = list.filter((d) => (d.discipline || '').toLowerCase() === filters.discipline!.toLowerCase());
+    }
+    if (filters?.atpCode && filters.atpCode !== 'All') {
+      list = list.filter((d) => (d.atpCode || '').toLowerCase() === filters.atpCode!.toLowerCase());
+    }
+    if (filters?.testStage && filters.testStage !== 'All') {
+      list = list.filter((d) => (d.testStage || '').toLowerCase() === filters.testStage!.toLowerCase());
+    }
+    if (filters?.equipmentTag && filters.equipmentTag !== 'All') {
+      const q = filters.equipmentTag.toLowerCase();
+      list = list.filter((d) => (d.equipmentTag || '').toLowerCase().includes(q));
+    }
+    if (filters?.uploadedBy && filters.uploadedBy !== 'All') {
+      const q = filters.uploadedBy.toLowerCase();
+      list = list.filter((d) => (d.uploadedByName || '').toLowerCase().includes(q));
+    }
+    if (filters?.search) {
+      const q = filters.search.toLowerCase();
+      list = list.filter(
+        (d) =>
+          (d.originalFileName || '').toLowerCase().includes(q) ||
+          (d.equipmentTag || '').toLowerCase().includes(q) ||
+          (d.equipmentName || '').toLowerCase().includes(q) ||
+          (d.twrReferenceNumber || '').toLowerCase().includes(q) ||
+          (d.atpCode || '').toLowerCase().includes(q) ||
+          (d.category || '').toLowerCase().includes(q) ||
+          (d.projectName || '').toLowerCase().includes(q) ||
+          (d.uploadedByName || '').toLowerCase().includes(q) ||
+          (d.googleDriveFolderPath || d.logicalFolderPath || '').toLowerCase().includes(q)
+      );
+    }
+    if (filters?.latestOnly) {
+      list = list.filter((d) => d.isLatestRevision !== false);
+    }
+
+    return list.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
+  }
+
+  public getProjectDocumentById(docId: string): ProjectDocument | null {
+    return (this.db.projectDocuments || []).find((d) => d.id === docId && !d.deleted) || null;
+  }
+
+  public getDocumentRevisions(docIdOrGroupId: string): DocumentRevisionRecord[] {
+    const targetRev = (this.db.documentRevisions || []).find(
+      (r) => r.documentId === docIdOrGroupId || r.documentGroupId === docIdOrGroupId
+    );
+    const groupId = targetRev?.documentGroupId || docIdOrGroupId;
+    return (this.db.documentRevisions || [])
+      .filter((r) => r.documentGroupId === groupId)
+      .sort((a, b) => b.revisionNumber - a.revisionNumber);
+  }
+
+  private resolveDocumentGroupId(docRec: ProjectDocument): string {
+    const existingRev = (this.db.documentRevisions || []).find((r) => r.documentId === docRec.id);
+    if (existingRev) return existingRev.documentGroupId;
+    if (docRec.sectionType === 'twr') {
+      return `grp-twr-${docRec.projectId}-${docRec.equipmentId || canonicalTag(docRec.equipmentTag)}-${docRec.atpCode || 'ATP'}-${docRec.atpSubType || 'std'}`;
+    }
+    return `grp-doc-${docRec.id}`;
+  }
+
+  public async uploadProjectDocument(
+    user: User,
+    payload: {
+      sectionType: DocumentSectionType;
+      category?: DocumentCategory;
+      projectId: string;
+      assignmentId?: string;
+      equipmentId?: string;
+      equipmentTag?: string;
+      equipmentName?: string;
+      discipline?: string;
+      atpCode?: string;
+      atpSubType?: ATPSubType;
+      atpName?: string;
+      atpReference?: string;
+      testStage?: TestStage;
+      twrReferenceNumber?: string;
+      documentDate?: string;
+      originalFileName: string;
+      fileType: string;
+      contentBase64: string;
+      remarks?: string;
+      tags?: string[];
+    },
+    explicitDriveToken?: string
+  ): Promise<{ document: ProjectDocument; revision: DocumentRevisionRecord }> {
+    const project = this.db.projects.find((p) => p.id === payload.projectId);
+    if (!project) {
+      throw new Error('Target project not found.');
+    }
+
+    const allowed = this.getAllowedProjectIdsForUser(user);
+    if (allowed && !allowed.has(project.id)) {
+      throw new Error('Access denied: you are not assigned to this project.');
+    }
+
+    const settings = this.getSystemSettings();
+    const storageConfig = settings.storageConfig || DEFAULT_STORAGE_CONFIG;
+    const { buffer, safeExt } = this.validateUploadedFile(
+      payload.originalFileName,
+      payload.contentBase64,
+      storageConfig.maxUploadSizeMb
+    );
+
+    const asg = payload.assignmentId ? this.db.assignments.find((a) => a.id === payload.assignmentId) : undefined;
+    const eq = payload.equipmentId
+      ? this.db.equipment.find((e) => e.id === payload.equipmentId)
+      : payload.equipmentTag
+      ? this.db.equipment.find((e) => e.projectId === project.id && tagsMatch(e.tag, payload.equipmentTag))
+      : undefined;
+
+    const sectionType: DocumentSectionType = payload.sectionType || 'other_project';
+    const category: DocumentCategory =
+      payload.category ||
+      (sectionType === 'site_testing'
+        ? payload.fileType?.startsWith('image/')
+          ? 'Site Testing Photo'
+          : 'Site Testing Document'
+        : sectionType === 'twr'
+        ? 'TWR Document'
+        : 'Other Project Document');
+
+    const compResult = await processFileWithSmartCompression({
+      buffer,
+      originalFileName: payload.originalFileName,
+      mimeType: payload.fileType || 'application/octet-stream',
+      config: storageConfig,
+    });
+
+    const docId = `doc-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+    const groupId = `grp-${docId}`;
+    const safeFileName = payload.originalFileName.replace(/[\\/:*?"<>|]/g, '_').trim() || `document.${safeExt}`;
+    const testStage: TestStage | undefined = payload.testStage || asg?.testStage;
+    const eqName = payload.equipmentName || eq?.name || asg?.equipmentName;
+    const eqTag = payload.equipmentTag || eq?.tag || asg?.equipmentTag;
+    const atpCode = payload.atpCode || asg?.atpCode;
+    const atpSub = payload.atpSubType || asg?.atpSubType || null;
+    const atpRef = payload.atpReference || (atpCode ? (atpSub ? `${atpCode}-${atpSub}` : atpCode) : undefined);
+    const atpName = payload.atpName || (atpCode ? formatATPStageLabel(atpCode, atpSub) : undefined);
+
+    const driveSegments = buildDriveFolderSegments({
+      rootFolderName: storageConfig.googleDriveRootFolderName,
+      projectCode: project.code,
+      projectName: project.name,
+      sectionType,
+      technicianName: asg?.assignedToName || user.fullName,
+      testStage: testStage || 'Internal',
+      equipmentName: eqName,
+      equipmentTag: eqTag,
+      twrReferenceNumber: payload.twrReferenceNumber,
+      atpName,
+      atpReference: atpRef,
+      otherCategoryFolder: sectionType === 'other_project' ? category : undefined,
+    });
+
+    const storageResult = await twrStorageService.uploadDocumentBinary({
+      docId,
+      projectId: project.id,
+      segments: driveSegments,
+      originalFileName: safeFileName,
+      mimeType: compResult.mimeType,
+      buffer: compResult.buffer,
+      description: `${category} | Project: ${project.name}${eqTag ? ` | Eq: ${eqTag}` : ''}`,
+      explicitDriveToken,
+      storageConfig,
+      legacyDir: false,
+    });
+
+    if (!this.db.projectDocuments) this.db.projectDocuments = [];
+    if (!this.db.documentRevisions) this.db.documentRevisions = [];
+
+    const now = new Date().toISOString();
+    const document: ProjectDocument = {
+      id: docId,
+      sectionType,
+      category,
+      projectId: project.id,
+      projectCode: project.code,
+      projectName: project.name,
+      discipline: payload.discipline || eq?.discipline || asg?.discipline,
+      equipmentId: eq?.id || payload.equipmentId || asg?.equipmentId,
+      equipmentName: eqName,
+      equipmentTag: eqTag,
+      atpCode,
+      atpSubType: atpSub,
+      atpName,
+      atpReference: atpRef,
+      testStage,
+      assignmentId: asg?.id || payload.assignmentId,
+      twrReferenceNumber: payload.twrReferenceNumber,
+      documentDate: payload.documentDate || now.split('T')[0],
+      originalFileName: safeFileName,
+      fileType: compResult.mimeType,
+      fileExtension: safeExt,
+      originalFileSize: compResult.originalFileSize,
+      storedFileSize: compResult.storedFileSize,
+      compressionApplied: compResult.compressionApplied,
+      compressionType: compResult.compressionType,
+      compressionRatio: compResult.compressionRatio,
+      compressionStatus: compResult.compressionStatus,
+      imageDimensions: compResult.imageDimensions,
+      checksumSha256: compResult.checksumSha256,
+      storageBackend: storageResult.storageBackend,
+      storedFilePath: storageResult.storedFilePath,
+      logicalFolderPath: storageResult.logicalFolderPath,
+      googleDriveFileId: storageResult.googleDriveFileId,
+      googleDriveFolderId: storageResult.googleDriveFolderId,
+      googleDriveFolderPath: storageResult.googleDriveFolderPath,
+      googleDriveWebViewLink: storageResult.googleDriveWebViewLink,
+      googleDriveAccountEmail: storageResult.googleDriveAccountEmail || storageConfig.googleDriveAccountEmail,
+      driveSyncPending: storageResult.driveSyncPending,
+      uploadedByUserId: user.id,
+      uploadedByName: user.fullName,
+      uploadedByRole: user.role,
+      uploadedAt: now,
+      updatedAt: now,
+      revisionNumber: 1,
+      isLatestRevision: true,
+      remarks: payload.remarks,
+      tags: payload.tags,
+    };
+
+    const revision: DocumentRevisionRecord = {
+      id: `rev-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      documentGroupId: groupId,
+      documentId: docId,
+      revisionNumber: 1,
+      originalFileName: safeFileName,
+      fileType: compResult.mimeType,
+      originalFileSize: compResult.originalFileSize,
+      storedFileSize: compResult.storedFileSize,
+      compressionApplied: compResult.compressionApplied,
+      compressionType: compResult.compressionType,
+      compressionRatio: compResult.compressionRatio,
+      compressionStatus: compResult.compressionStatus,
+      storageBackend: storageResult.storageBackend,
+      storedFilePath: storageResult.storedFilePath,
+      logicalFolderPath: storageResult.logicalFolderPath,
+      googleDriveFileId: storageResult.googleDriveFileId,
+      googleDriveFolderId: storageResult.googleDriveFolderId,
+      googleDriveFolderPath: storageResult.googleDriveFolderPath,
+      googleDriveWebViewLink: storageResult.googleDriveWebViewLink,
+      uploadedByUserId: user.id,
+      uploadedByName: user.fullName,
+      uploadedAt: now,
+      changeReason: payload.remarks || 'Initial Upload',
+      isCurrentLatest: true,
+    };
+
+    this.db.projectDocuments.unshift(document);
+    this.db.documentRevisions.unshift(revision);
+
+    this.logAudit(
+      user,
+      'UPLOAD_DOCUMENT',
+      'ProjectDocument',
+      docId,
+      `Uploaded ${category} (${safeFileName}) to ${storageResult.logicalFolderPath} [${compResult.compressionType}, ${compResult.compressionRatio}% saved]`
+    );
+
+    this.persist();
+    firestoreService.saveProjectDocument(document).catch(() => {});
+    firestoreService.saveDocumentRevision(revision).catch(() => {});
+    realtimeHub.broadcast('document:created', { document, revision });
+    return { document, revision };
+  }
+
+  public async replaceProjectDocument(
+    user: User,
+    docId: string,
+    payload: {
+      originalFileName: string;
+      fileType: string;
+      contentBase64: string;
+      remarks?: string;
+      documentDate?: string;
+    },
+    explicitDriveToken?: string
+  ): Promise<{ document: ProjectDocument; revision: DocumentRevisionRecord }> {
+    const existingDoc = this.getProjectDocumentById(docId);
+    if (!existingDoc) throw new Error('Document not found.');
+
+    if (existingDoc.sectionType === 'twr' && existingDoc.twrDocumentId) {
+      const nextTwr = await this.replaceTWRDocument(
+        user,
+        existingDoc.twrDocumentId,
+        {
+          originalFileName: payload.originalFileName,
+          fileType: payload.fileType,
+          contentBase64: payload.contentBase64,
+          remarks: payload.remarks,
+          documentDate: payload.documentDate,
+        },
+        explicitDriveToken
+      );
+      const nextProjDoc = this.db.projectDocuments!.find((d) => d.twrDocumentId === nextTwr.id)!;
+      const nextRev = this.db.documentRevisions!.find((r) => r.documentId === nextProjDoc.id)!;
+      return { document: nextProjDoc, revision: nextRev };
+    }
+
+    const allowed = this.getAllowedProjectIdsForUser(user);
+    if (allowed && !allowed.has(existingDoc.projectId)) {
+      throw new Error('Access denied to replace this document.');
+    }
+    if (user.role !== 'admin' && existingDoc.uploadedByUserId !== user.id) {
+      throw new Error('Only Administrators or the original uploader can replace this document.');
+    }
+
+    const settings = this.getSystemSettings();
+    const storageConfig = settings.storageConfig || DEFAULT_STORAGE_CONFIG;
+    const { buffer, safeExt } = this.validateUploadedFile(
+      payload.originalFileName,
+      payload.contentBase64,
+      storageConfig.maxUploadSizeMb
+    );
+
+    const compResult = await processFileWithSmartCompression({
+      buffer,
+      originalFileName: payload.originalFileName,
+      mimeType: payload.fileType || 'application/octet-stream',
+      config: storageConfig,
+    });
+
+    const groupId = this.resolveDocumentGroupId(existingDoc);
+    const groupRevs = this.getDocumentRevisions(groupId);
+    const maxRev = groupRevs.reduce((acc, r) => Math.max(acc, r.revisionNumber), existingDoc.revisionNumber || 1);
+    const nextRevNumber = maxRev + 1;
+
+    const newDocId = `doc-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+    const safeFileName = payload.originalFileName.replace(/[\\/:*?"<>|]/g, '_').trim() || `document.${safeExt}`;
+    const segments = (existingDoc.logicalFolderPath || '').split(' / ').filter(Boolean);
+    const project = this.db.projects.find((p) => p.id === existingDoc.projectId);
+    const driveSegments =
+      segments.length > 0
+        ? segments
+        : buildDriveFolderSegments({
+            rootFolderName: storageConfig.googleDriveRootFolderName,
+            projectCode: project?.code,
+            projectName: existingDoc.projectName,
+            sectionType: existingDoc.sectionType,
+            technicianName: existingDoc.uploadedByName,
+            testStage: existingDoc.testStage,
+            equipmentName: existingDoc.equipmentName,
+            equipmentTag: existingDoc.equipmentTag,
+            otherCategoryFolder: existingDoc.category,
+          });
+
+    const storageResult = await twrStorageService.uploadDocumentBinary({
+      docId: newDocId,
+      projectId: existingDoc.projectId,
+      segments: driveSegments,
+      originalFileName: safeFileName,
+      mimeType: compResult.mimeType,
+      buffer: compResult.buffer,
+      description: `Rev ${nextRevNumber} replacement for ${existingDoc.originalFileName}`,
+      explicitDriveToken,
+      storageConfig,
+      legacyDir: false,
+    });
+
+    const now = new Date().toISOString();
+    // Preserve previous revision strictly intact
+    for (const prevDoc of this.db.projectDocuments || []) {
+      if (prevDoc.id === existingDoc.id || this.resolveDocumentGroupId(prevDoc) === groupId) {
+        if (prevDoc.isLatestRevision) {
+          prevDoc.isLatestRevision = false;
+          prevDoc.supersededById = newDocId;
+          prevDoc.updatedAt = now;
+          firestoreService.saveProjectDocument(prevDoc).catch(() => {});
+        }
+      }
+    }
+    for (const r of this.db.documentRevisions || []) {
+      if (r.documentGroupId === groupId && r.isCurrentLatest) {
+        r.isCurrentLatest = false;
+        firestoreService.saveDocumentRevision(r).catch(() => {});
+      }
+    }
+
+    const nextDoc: ProjectDocument = {
+      ...existingDoc,
+      id: newDocId,
+      originalFileName: safeFileName,
+      fileType: compResult.mimeType,
+      fileExtension: safeExt,
+      originalFileSize: compResult.originalFileSize,
+      storedFileSize: compResult.storedFileSize,
+      compressionApplied: compResult.compressionApplied,
+      compressionType: compResult.compressionType,
+      compressionRatio: compResult.compressionRatio,
+      compressionStatus: compResult.compressionStatus,
+      imageDimensions: compResult.imageDimensions,
+      checksumSha256: compResult.checksumSha256,
+      storageBackend: storageResult.storageBackend,
+      storedFilePath: storageResult.storedFilePath,
+      logicalFolderPath: storageResult.logicalFolderPath,
+      googleDriveFileId: storageResult.googleDriveFileId,
+      googleDriveFolderId: storageResult.googleDriveFolderId,
+      googleDriveFolderPath: storageResult.googleDriveFolderPath,
+      googleDriveWebViewLink: storageResult.googleDriveWebViewLink,
+      googleDriveAccountEmail: storageResult.googleDriveAccountEmail || existingDoc.googleDriveAccountEmail,
+      driveSyncPending: storageResult.driveSyncPending,
+      documentDate: payload.documentDate || existingDoc.documentDate,
+      uploadedByUserId: user.id,
+      uploadedByName: user.fullName,
+      uploadedByRole: user.role,
+      uploadedAt: now,
+      updatedAt: now,
+      revisionNumber: nextRevNumber,
+      isLatestRevision: true,
+      replacesDocumentId: existingDoc.id,
+      supersededById: undefined,
+      remarks: payload.remarks || `Replaced Rev ${existingDoc.revisionNumber}`,
+    };
+
+    const nextRev: DocumentRevisionRecord = {
+      id: `rev-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      documentGroupId: groupId,
+      documentId: newDocId,
+      revisionNumber: nextRevNumber,
+      originalFileName: safeFileName,
+      fileType: compResult.mimeType,
+      originalFileSize: compResult.originalFileSize,
+      storedFileSize: compResult.storedFileSize,
+      compressionApplied: compResult.compressionApplied,
+      compressionType: compResult.compressionType,
+      compressionRatio: compResult.compressionRatio,
+      compressionStatus: compResult.compressionStatus,
+      storageBackend: storageResult.storageBackend,
+      storedFilePath: storageResult.storedFilePath,
+      logicalFolderPath: storageResult.logicalFolderPath,
+      googleDriveFileId: storageResult.googleDriveFileId,
+      googleDriveFolderId: storageResult.googleDriveFolderId,
+      googleDriveFolderPath: storageResult.googleDriveFolderPath,
+      googleDriveWebViewLink: storageResult.googleDriveWebViewLink,
+      uploadedByUserId: user.id,
+      uploadedByName: user.fullName,
+      uploadedAt: now,
+      changeReason: payload.remarks || `Replaced Rev ${existingDoc.revisionNumber}`,
+      isCurrentLatest: true,
+    };
+
+    this.db.projectDocuments!.unshift(nextDoc);
+    this.db.documentRevisions!.unshift(nextRev);
+
+    this.logAudit(
+      user,
+      'REPLACE_DOCUMENT',
+      'ProjectDocument',
+      newDocId,
+      `Replaced ${existingDoc.originalFileName} (Rev ${existingDoc.revisionNumber}) with ${safeFileName} (Rev ${nextRevNumber}); previous revision preserved.`
+    );
+
+    this.persist();
+    firestoreService.saveProjectDocument(nextDoc).catch(() => {});
+    firestoreService.saveDocumentRevision(nextRev).catch(() => {});
+    realtimeHub.broadcast('document:replaced', { previousDocId: existingDoc.id, document: nextDoc, revision: nextRev });
+    return { document: nextDoc, revision: nextRev };
+  }
+
+  public async restoreProjectDocumentRevision(
+    user: User,
+    docId: string,
+    targetRevisionNumber: number,
+    explicitDriveToken?: string
+  ): Promise<{ document: ProjectDocument; revision: DocumentRevisionRecord }> {
+    const currentDoc = this.getProjectDocumentById(docId);
+    if (!currentDoc) throw new Error('Document not found.');
+    const allowed = this.getAllowedProjectIdsForUser(user);
+    if (allowed && !allowed.has(currentDoc.projectId)) {
+      throw new Error('Access denied.');
+    }
+    if (user.role !== 'admin' && currentDoc.uploadedByUserId !== user.id) {
+      throw new Error('Only Administrators or the document uploader can restore a revision.');
+    }
+
+    const groupId = this.resolveDocumentGroupId(currentDoc);
+    const revs = this.getDocumentRevisions(groupId);
+    const targetRev = revs.find((r) => r.revisionNumber === targetRevisionNumber);
+    if (!targetRev) {
+      throw new Error(`Revision ${targetRevisionNumber} not found.`);
+    }
+
+    const targetDoc =
+      this.db.projectDocuments?.find((d) => d.id === targetRev.documentId) ||
+      ({
+        id: targetRev.documentId,
+        originalFileName: targetRev.originalFileName,
+        storedFilePath: targetRev.storedFilePath,
+        storageBackend: targetRev.storageBackend,
+        googleDriveFileId: targetRev.googleDriveFileId,
+      } as ProjectDocument);
+
+    const buffer = await twrStorageService.readBinaryByMetadata(targetDoc, explicitDriveToken);
+    if (!buffer) {
+      throw new Error(`Unable to read stored binary for Rev ${targetRevisionNumber} (${targetRev.originalFileName}).`);
+    }
+
+    const settings = this.getSystemSettings();
+    const storageConfig = settings.storageConfig || DEFAULT_STORAGE_CONFIG;
+    const maxRev = revs.reduce((acc, r) => Math.max(acc, r.revisionNumber), currentDoc.revisionNumber || 1);
+    const nextRevNumber = maxRev + 1;
+    const newDocId = `doc-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+    const segments = (targetRev.logicalFolderPath || currentDoc.logicalFolderPath || '').split(' / ').filter(Boolean);
+
+    const storageResult = await twrStorageService.uploadDocumentBinary({
+      docId: newDocId,
+      projectId: currentDoc.projectId,
+      segments: segments.length > 0 ? segments : [storageConfig.googleDriveRootFolderName, currentDoc.projectName, '03 - OTHER PROJECT DOCUMENTS'],
+      originalFileName: targetRev.originalFileName,
+      mimeType: targetRev.fileType,
+      buffer,
+      description: `Restored from Rev ${targetRevisionNumber} as Rev ${nextRevNumber}`,
+      explicitDriveToken,
+      storageConfig,
+      legacyDir: currentDoc.sectionType === 'twr',
+    });
+
+    const now = new Date().toISOString();
+    for (const prevDoc of this.db.projectDocuments || []) {
+      if (this.resolveDocumentGroupId(prevDoc) === groupId && prevDoc.isLatestRevision) {
+        prevDoc.isLatestRevision = false;
+        prevDoc.supersededById = newDocId;
+        prevDoc.updatedAt = now;
+        firestoreService.saveProjectDocument(prevDoc).catch(() => {});
+      }
+    }
+    for (const r of this.db.documentRevisions || []) {
+      if (r.documentGroupId === groupId && r.isCurrentLatest) {
+        r.isCurrentLatest = false;
+        firestoreService.saveDocumentRevision(r).catch(() => {});
+      }
+    }
+
+    let restoredTwrId = currentDoc.twrDocumentId;
+    if (currentDoc.sectionType === 'twr' && currentDoc.assignmentId) {
+      const newTwrId = `twr-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      restoredTwrId = newTwrId;
+      for (const t of this.db.twrDocuments || []) {
+        if (
+          t.projectId === currentDoc.projectId &&
+          t.assignmentId === currentDoc.assignmentId &&
+          t.isLatestRevision
+        ) {
+          t.isLatestRevision = false;
+          t.supersededById = newTwrId;
+          firestoreService.saveTWRDocument(t).catch(() => {});
+        }
+      }
+      const prevTwr = this.db.twrDocuments?.find((t) => t.id === currentDoc.twrDocumentId);
+      if (prevTwr) {
+        const restoredTwr: TWRDocument = {
+          ...prevTwr,
+          id: newTwrId,
+          originalFileName: targetRev.originalFileName,
+          fileType: targetRev.fileType,
+          fileSizeBytes: targetRev.storedFileSize,
+          originalFileSize: targetRev.originalFileSize,
+          storedFileSize: targetRev.storedFileSize,
+          compressionApplied: targetRev.compressionApplied,
+          compressionType: targetRev.compressionType,
+          compressionRatio: targetRev.compressionRatio,
+          compressionStatus: targetRev.compressionStatus,
+          storageBackend: storageResult.storageBackend,
+          storedFilePath: storageResult.storedFilePath,
+          logicalFolderPath: storageResult.logicalFolderPath,
+          googleDriveFileId: storageResult.googleDriveFileId,
+          googleDriveFolderId: storageResult.googleDriveFolderId,
+          googleDriveFolderPath: storageResult.googleDriveFolderPath,
+          googleDriveWebViewLink: storageResult.googleDriveWebViewLink,
+          driveSyncPending: storageResult.driveSyncPending,
+          uploadedByUserId: user.id,
+          uploadedByName: user.fullName,
+          uploadedAt: now,
+          revisionNumber: nextRevNumber,
+          isLatestRevision: true,
+          replacesDocumentId: prevTwr.id,
+          supersededById: undefined,
+          remarks: `Restored from Rev ${targetRevisionNumber}`,
+        };
+        this.db.twrDocuments!.unshift(restoredTwr);
+        const asg = this.db.assignments.find((a) => a.id === prevTwr.assignmentId);
+        if (asg) {
+          asg.latestTwrDocumentId = newTwrId;
+          this.syncAssignmentToFirestore(asg).catch(() => {});
+        }
+        firestoreService.saveTWRDocument(restoredTwr).catch(() => {});
+        realtimeHub.broadcast('twr:updated', { twr: restoredTwr });
+      }
+    }
+
+    const restoredDoc: ProjectDocument = {
+      ...currentDoc,
+      id: newDocId,
+      twrDocumentId: restoredTwrId,
+      originalFileName: targetRev.originalFileName,
+      fileType: targetRev.fileType,
+      originalFileSize: targetRev.originalFileSize,
+      storedFileSize: targetRev.storedFileSize,
+      compressionApplied: targetRev.compressionApplied,
+      compressionType: targetRev.compressionType,
+      compressionRatio: targetRev.compressionRatio,
+      compressionStatus: targetRev.compressionStatus,
+      storageBackend: storageResult.storageBackend,
+      storedFilePath: storageResult.storedFilePath,
+      logicalFolderPath: storageResult.logicalFolderPath,
+      googleDriveFileId: storageResult.googleDriveFileId,
+      googleDriveFolderId: storageResult.googleDriveFolderId,
+      googleDriveFolderPath: storageResult.googleDriveFolderPath,
+      googleDriveWebViewLink: storageResult.googleDriveWebViewLink,
+      driveSyncPending: storageResult.driveSyncPending,
+      uploadedByUserId: user.id,
+      uploadedByName: user.fullName,
+      uploadedByRole: user.role,
+      uploadedAt: now,
+      updatedAt: now,
+      revisionNumber: nextRevNumber,
+      isLatestRevision: true,
+      replacesDocumentId: currentDoc.id,
+      supersededById: undefined,
+      remarks: `Restored from Rev ${targetRevisionNumber}`,
+    };
+
+    const restoredRevRecord: DocumentRevisionRecord = {
+      id: `rev-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      documentGroupId: groupId,
+      documentId: newDocId,
+      revisionNumber: nextRevNumber,
+      originalFileName: targetRev.originalFileName,
+      fileType: targetRev.fileType,
+      originalFileSize: targetRev.originalFileSize,
+      storedFileSize: targetRev.storedFileSize,
+      compressionApplied: targetRev.compressionApplied,
+      compressionType: targetRev.compressionType,
+      compressionRatio: targetRev.compressionRatio,
+      compressionStatus: targetRev.compressionStatus,
+      storageBackend: storageResult.storageBackend,
+      storedFilePath: storageResult.storedFilePath,
+      logicalFolderPath: storageResult.logicalFolderPath,
+      googleDriveFileId: storageResult.googleDriveFileId,
+      googleDriveFolderId: storageResult.googleDriveFolderId,
+      googleDriveFolderPath: storageResult.googleDriveFolderPath,
+      googleDriveWebViewLink: storageResult.googleDriveWebViewLink,
+      uploadedByUserId: user.id,
+      uploadedByName: user.fullName,
+      uploadedAt: now,
+      changeReason: `Restored from Rev ${targetRevisionNumber}`,
+      restoredFromRevision: targetRevisionNumber,
+      isCurrentLatest: true,
+    };
+
+    this.db.projectDocuments!.unshift(restoredDoc);
+    this.db.documentRevisions!.unshift(restoredRevRecord);
+
+    this.logAudit(
+      user,
+      'RESTORE_DOCUMENT_REVISION',
+      'ProjectDocument',
+      newDocId,
+      `Restored ${targetRev.originalFileName} from Rev ${targetRevisionNumber} as Rev ${nextRevNumber}`
+    );
+
+    this.persist();
+    firestoreService.saveProjectDocument(restoredDoc).catch(() => {});
+    firestoreService.saveDocumentRevision(restoredRevRecord).catch(() => {});
+    realtimeHub.broadcast('document:updated', { document: restoredDoc, revision: restoredRevRecord });
+    return { document: restoredDoc, revision: restoredRevRecord };
+  }
+
+  public async deleteProjectDocument(
+    adminUser: User,
+    docId: string,
+    explicitDriveToken?: string,
+    trashDriveFile = true
+  ): Promise<{ success: boolean; message: string }> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Administrators can delete project documents.');
+    }
+    const targetDoc = (this.db.projectDocuments || []).find((d) => d.id === docId);
+    if (!targetDoc) throw new Error('Document not found.');
+    const groupId = this.resolveDocumentGroupId(targetDoc);
+
+    const docsToRemove = (this.db.projectDocuments || []).filter(
+      (d) => d.id === docId || this.resolveDocumentGroupId(d) === groupId
+    );
+    const removedIds = new Set(docsToRemove.map((d) => d.id));
+
+    this.db.projectDocuments = (this.db.projectDocuments || []).filter((d) => !removedIds.has(d.id));
+    this.db.documentRevisions = (this.db.documentRevisions || []).filter(
+      (r) => r.documentGroupId !== groupId && !removedIds.has(r.documentId)
+    );
+
+    for (const d of docsToRemove) {
+      this.addPendingId('pendingDeletedDocumentIds', d.id);
+      if (trashDriveFile && d.googleDriveFileId) {
+        await googleDriveService.trashFile(d.googleDriveFileId, explicitDriveToken).catch(() => false);
+      }
+      await twrStorageService.deleteTWRBinary(d.twrDocumentId || d.id).catch(() => {});
+
+      if (d.twrDocumentId && this.db.twrDocuments) {
+        this.db.twrDocuments = this.db.twrDocuments.filter((t) => t.id !== d.twrDocumentId);
+        this.addPendingId('pendingDeletedTwrIds', d.twrDocumentId);
+        if (await firestoreService.deleteTWRDocument(d.twrDocumentId)) {
+          this.removePendingId('pendingDeletedTwrIds', d.twrDocumentId);
+        }
+      }
+
+      if (await firestoreService.deleteProjectDocument(d.id)) {
+        this.removePendingId('pendingDeletedDocumentIds', d.id);
+      }
+    }
+
+    this.logAudit(
+      adminUser,
+      'DELETE_DOCUMENT',
+      'ProjectDocument',
+      targetDoc.id,
+      `Deleted ${targetDoc.category} (${targetDoc.originalFileName}) and ${docsToRemove.length} revision record(s) permanently.`
+    );
+    this.persistLocalOnly();
+    realtimeHub.broadcast('document:deleted', { documentId: targetDoc.id, deletedIds: Array.from(removedIds) });
+    return { success: true, message: `Deleted ${targetDoc.originalFileName} permanently.` };
+  }
+
+  public getDocumentAnalytics(user: User, projectId?: string): DocumentAnalyticsSummary {
+    const docs = this.getProjectDocuments(user, { projectId });
+    const allowedDocIds = new Set(docs.map((d) => d.id));
+    const revs = (this.db.documentRevisions || []).filter((r) => allowedDocIds.has(r.documentId));
+
+    let driveSyncedCount = 0;
+    let pendingSyncCount = 0;
+    let totalOriginalBytes = 0;
+    let totalStoredBytes = 0;
+
+    const bySection = {
+      site_testing: { count: 0, originalBytes: 0, storedBytes: 0 },
+      twr: { count: 0, originalBytes: 0, storedBytes: 0 },
+      other_project: { count: 0, originalBytes: 0, storedBytes: 0 },
+    };
+    const projMap = new Map<string, { projectId: string; projectName: string; count: number; originalBytes: number; storedBytes: number; savedBytes: number }>();
+    const catMap = new Map<string, { category: string; count: number; storedBytes: number }>();
+
+    for (const d of docs) {
+      const orig = d.originalFileSize || 0;
+      const stored = d.storedFileSize || orig;
+      totalOriginalBytes += orig;
+      totalStoredBytes += stored;
+      if (d.storageBackend === 'google-drive' && d.googleDriveFileId && !d.driveSyncPending) {
+        driveSyncedCount++;
+      } else {
+        pendingSyncCount++;
+      }
+
+      const sec = bySection[d.sectionType] || bySection.other_project;
+      sec.count++;
+      sec.originalBytes += orig;
+      sec.storedBytes += stored;
+
+      const pEntry = projMap.get(d.projectId) || {
+        projectId: d.projectId,
+        projectName: d.projectName,
+        count: 0,
+        originalBytes: 0,
+        storedBytes: 0,
+        savedBytes: 0,
+      };
+      pEntry.count++;
+      pEntry.originalBytes += orig;
+      pEntry.storedBytes += stored;
+      pEntry.savedBytes = Math.max(0, pEntry.originalBytes - pEntry.storedBytes);
+      projMap.set(d.projectId, pEntry);
+
+      const cEntry = catMap.get(d.category) || { category: d.category, count: 0, storedBytes: 0 };
+      cEntry.count++;
+      cEntry.storedBytes += stored;
+      catMap.set(d.category, cEntry);
+    }
+
+    const totalSavedBytes = Math.max(0, totalOriginalBytes - totalStoredBytes);
+    const averageSavingsPercent =
+      totalOriginalBytes > 0 ? Math.round((totalSavedBytes / totalOriginalBytes) * 1000) / 10 : 0;
+
+    return {
+      totalDocuments: docs.length,
+      totalRevisions: revs.length,
+      driveSyncedCount,
+      pendingSyncCount,
+      totalOriginalBytes,
+      totalStoredBytes,
+      totalSavedBytes,
+      averageSavingsPercent,
+      bySection,
+      byProject: Array.from(projMap.values()).sort((a, b) => b.count - a.count),
+      byCategory: Array.from(catMap.values()).sort((a, b) => b.count - a.count),
+    };
+  }
+
+  public async getDriveStatus(explicitDriveToken?: string): Promise<DriveConnectionStatus> {
+    const config = this.getSystemSettings().storageConfig || DEFAULT_STORAGE_CONFIG;
+    const docs = (this.db.projectDocuments || []).filter((d) => !d.deleted);
+    const pendingSyncCount = docs.filter((d) => d.driveSyncPending || !d.googleDriveFileId).length;
+    const totalDriveFiles = docs.filter((d) => !!d.googleDriveFileId && !d.driveSyncPending).length;
+
+    return googleDriveService.verifyConnection({
+      explicitToken: explicitDriveToken,
+      config,
+      pendingSyncCount,
+      totalDriveFiles,
+    });
+  }
+
+  public async initializeProjectDriveFolders(
+    adminUser: User,
+    projectId?: string,
+    explicitDriveToken?: string
+  ): Promise<{ initializedProjects: number; foldersCreated: number; paths: string[] }> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Administrators can initialize Google Drive project folders.');
+    }
+    const config = this.getSystemSettings().storageConfig || DEFAULT_STORAGE_CONFIG;
+    const targetProjects = projectId
+      ? this.db.projects.filter((p) => p.id === projectId)
+      : this.db.projects.filter((p) => !p.archived);
+
+    let foldersCreated = 0;
+    const paths: string[] = [];
+
+    for (const proj of targetProjects) {
+      const baseSegments = [
+        [config.googleDriveRootFolderName, `${proj.code ? `${proj.code} - ` : ''}${proj.name}`, '01 - SITE TESTING DOCUMENTS'],
+        [config.googleDriveRootFolderName, `${proj.code ? `${proj.code} - ` : ''}${proj.name}`, '02 - TWR DOCUMENTS'],
+        [config.googleDriveRootFolderName, `${proj.code ? `${proj.code} - ` : ''}${proj.name}`, '03 - OTHER PROJECT DOCUMENTS'],
+      ];
+      for (const segs of baseSegments) {
+        const res = await googleDriveService.ensureFolderHierarchy({
+          segments: segs,
+          projectId: proj.id,
+          explicitToken: explicitDriveToken,
+          config,
+        });
+        foldersCreated += res.recordsCreated.length;
+        paths.push(res.logicalPath);
+      }
+    }
+
+    this.logAudit(
+      adminUser,
+      'INIT_DRIVE_FOLDERS',
+      'GoogleDrive',
+      projectId || 'all',
+      `Initialized Google Drive folder structure across ${targetProjects.length} project(s) (${foldersCreated} new folders created).`
+    );
+    this.persist();
+    return { initializedProjects: targetProjects.length, foldersCreated, paths };
+  }
+
+  public async syncPendingDocumentsToDrive(
+    adminUser: User,
+    explicitDriveToken?: string
+  ): Promise<{ syncedCount: number; failedCount: number; remainingPending: number }> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Administrators can sync pending documents to Google Drive.');
+    }
+    const config = this.getSystemSettings().storageConfig || DEFAULT_STORAGE_CONFIG;
+    const driveClient = googleDriveService.getDriveClient(explicitDriveToken);
+    if (!driveClient) {
+      throw new Error(
+        `Google Drive is not connected for ${config.googleDriveAccountEmail || DESIGNATED_DRIVE_ACCOUNT}. Sign in with Google Drive first.`
+      );
+    }
+
+    let syncedCount = 0;
+    let failedCount = 0;
+
+    const pendingDocs = (this.db.projectDocuments || []).filter(
+      (d) => !d.deleted && (d.driveSyncPending || !d.googleDriveFileId)
+    );
+
+    for (const docRec of pendingDocs) {
+      try {
+        const buf = await twrStorageService.readProjectDocumentBinary(docRec, explicitDriveToken);
+        if (!buf) {
+          failedCount++;
+          continue;
+        }
+        const segments = (docRec.logicalFolderPath || '').split(' / ').filter(Boolean);
+        const project = this.db.projects.find((p) => p.id === docRec.projectId);
+        const driveSegments =
+          segments.length > 0
+            ? segments
+            : buildDriveFolderSegments({
+                rootFolderName: config.googleDriveRootFolderName,
+                projectCode: project?.code,
+                projectName: docRec.projectName,
+                sectionType: docRec.sectionType,
+                technicianName: docRec.uploadedByName,
+                testStage: docRec.testStage,
+                equipmentName: docRec.equipmentName,
+                equipmentTag: docRec.equipmentTag,
+                twrReferenceNumber: docRec.twrReferenceNumber,
+                atpName: docRec.atpName,
+                atpReference: docRec.atpReference,
+                otherCategoryFolder: docRec.category,
+              });
+
+        const driveRes = await googleDriveService.uploadFile({
+          buffer: buf,
+          fileName: docRec.originalFileName,
+          mimeType: docRec.fileType || 'application/octet-stream',
+          segments: driveSegments,
+          projectId: docRec.projectId,
+          description: docRec.remarks || docRec.category,
+          explicitToken: explicitDriveToken,
+          config,
+        });
+
+        docRec.storageBackend = 'google-drive';
+        docRec.storedFilePath = `gdrive://${driveRes.googleDriveFileId}`;
+        docRec.googleDriveFileId = driveRes.googleDriveFileId;
+        docRec.googleDriveFolderId = driveRes.googleDriveFolderId;
+        docRec.googleDriveFolderPath = driveRes.googleDriveFolderPath;
+        docRec.googleDriveWebViewLink = driveRes.googleDriveWebViewLink;
+        docRec.googleDriveAccountEmail = driveRes.accountEmail;
+        docRec.driveSyncPending = false;
+        docRec.updatedAt = new Date().toISOString();
+        firestoreService.saveProjectDocument(docRec).catch(() => {});
+
+        if (docRec.twrDocumentId && this.db.twrDocuments) {
+          const twr = this.db.twrDocuments.find((t) => t.id === docRec.twrDocumentId);
+          if (twr) {
+            twr.storageBackend = 'google-drive';
+            twr.storedFilePath = docRec.storedFilePath;
+            twr.googleDriveFileId = driveRes.googleDriveFileId;
+            twr.googleDriveFolderId = driveRes.googleDriveFolderId;
+            twr.googleDriveFolderPath = driveRes.googleDriveFolderPath;
+            twr.googleDriveWebViewLink = driveRes.googleDriveWebViewLink;
+            twr.googleDriveAccountEmail = driveRes.accountEmail;
+            twr.driveSyncPending = false;
+            firestoreService.saveTWRDocument(twr).catch(() => {});
+          }
+        }
+
+        const rev = this.db.documentRevisions?.find((r) => r.documentId === docRec.id);
+        if (rev) {
+          rev.storageBackend = 'google-drive';
+          rev.storedFilePath = docRec.storedFilePath;
+          rev.googleDriveFileId = driveRes.googleDriveFileId;
+          rev.googleDriveFolderId = driveRes.googleDriveFolderId;
+          rev.googleDriveFolderPath = driveRes.googleDriveFolderPath;
+          rev.googleDriveWebViewLink = driveRes.googleDriveWebViewLink;
+          firestoreService.saveDocumentRevision(rev).catch(() => {});
+        }
+
+        syncedCount++;
+      } catch (err) {
+        console.warn('[GoogleDriveSync] Failed syncing document', docRec.id, (err as Error).message);
+        failedCount++;
+      }
+    }
+
+    const remainingPending = (this.db.projectDocuments || []).filter(
+      (d) => !d.deleted && (d.driveSyncPending || !d.googleDriveFileId)
+    ).length;
+
+    if (syncedCount > 0) {
+      this.logAudit(
+        adminUser,
+        'SYNC_PENDING_DRIVE',
+        'GoogleDrive',
+        'batch',
+        `Synced ${syncedCount} pending documents to Google Drive (${failedCount} failed, ${remainingPending} remaining).`
+      );
+      this.persist();
+      realtimeHub.broadcast('system:sync', { type: 'drive_sync', syncedCount });
+    }
+
+    return { syncedCount, failedCount, remainingPending };
   }
 
   public getChecklists(): Checklist[] {
@@ -4951,23 +6443,37 @@ class DatabaseService {
         requireWitnessSignoff: true,
         defaultLocation: 'KAFD Building',
         safetyNotice: 'All field testing personnel must wear certified PPE: hard hat, safety glasses, high-visibility vest, and steel-toe boots.',
+        storageConfig: { ...DEFAULT_STORAGE_CONFIG },
         updatedAt: new Date().toISOString(),
       };
       this.persist();
       firestoreService.saveSystemSettings(this.db.systemSettings).catch((err) => console.error('[Firestore] Error saving initial system settings:', err));
+    } else if (!this.db.systemSettings.storageConfig) {
+      this.db.systemSettings.storageConfig = { ...DEFAULT_STORAGE_CONFIG };
+    } else {
+      this.db.systemSettings.storageConfig = {
+        ...DEFAULT_STORAGE_CONFIG,
+        ...this.db.systemSettings.storageConfig,
+      };
     }
     return this.db.systemSettings;
   }
 
   public updateSystemSettings(adminUser: User, updates: Partial<SystemSettings>): SystemSettings {
     const current = this.getSystemSettings();
+    const mergedStorageConfig: StorageCompressionSettings = {
+      ...DEFAULT_STORAGE_CONFIG,
+      ...(current.storageConfig || {}),
+      ...(updates.storageConfig || {}),
+    };
     const updated: SystemSettings = {
       ...current,
       ...updates,
+      storageConfig: mergedStorageConfig,
       updatedAt: new Date().toISOString(),
     };
     this.db.systemSettings = updated;
-    this.logAudit(adminUser, 'UPDATE_SYSTEM_SETTINGS', 'SystemSettings', 'global', 'Updated system-wide commissioning configuration');
+    this.logAudit(adminUser, 'UPDATE_SYSTEM_SETTINGS', 'SystemSettings', 'global', 'Updated system-wide commissioning and Google Drive storage configuration');
     this.persist();
     firestoreService.saveSystemSettings(updated).catch((err) => console.error('[Firestore] Error saving system settings:', err));
     realtimeHub.broadcast('settings:system_updated', { settings: updated });

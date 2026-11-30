@@ -6,10 +6,16 @@ import {
   Checklist,
   DashboardMetrics,
   Discipline,
+  DocumentAnalyticsSummary,
+  DocumentCategory,
+  DocumentRevisionRecord,
+  DocumentSectionType,
+  DriveConnectionStatus,
   EquipmentHistoryEntry,
   EquipmentItem,
   NotificationItem,
   Project,
+  ProjectDocument,
   SystemSettings,
   TWRDocument,
   TaskAssignment,
@@ -18,7 +24,9 @@ import {
   TestSubmissionRevision,
   User,
   UserSettings,
+  ATPSubType,
 } from '../types';
+import { getDriveAccessToken } from './firebase';
 
 const TOKEN_KEY = 'mep_session_token';
 
@@ -51,6 +59,7 @@ class ApiService {
 
   private async request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
     const token = this.getToken();
+    const driveToken = getDriveAccessToken();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       ...(options.headers as Record<string, string>),
@@ -58,6 +67,9 @@ class ApiService {
 
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
+    }
+    if (driveToken) {
+      headers['x-google-drive-token'] = driveToken;
     }
 
     const response = await fetch(endpoint, {
@@ -365,10 +377,40 @@ class ApiService {
     fileType: string;
     contentBase64: string;
     remarks?: string;
+    twrReferenceNumber?: string;
+    documentDate?: string;
+    replacesTwrId?: string;
   }): Promise<TWRDocument> {
     return this.request<TWRDocument>('/api/twr/upload', {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  }
+
+  public async replaceTWR(
+    twrId: string,
+    payload: {
+      originalFileName: string;
+      fileType: string;
+      contentBase64: string;
+      remarks?: string;
+      twrReferenceNumber?: string;
+      documentDate?: string;
+    }
+  ): Promise<TWRDocument> {
+    return this.request<TWRDocument>(`/api/twr/${encodeURIComponent(twrId)}/replace`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  public async restoreTWRRevision(
+    twrId: string,
+    revisionNumber: number
+  ): Promise<{ document: ProjectDocument; revision: DocumentRevisionRecord }> {
+    return this.request(`/api/twr/${encodeURIComponent(twrId)}/restore`, {
+      method: 'POST',
+      body: JSON.stringify({ revisionNumber }),
     });
   }
 
@@ -388,6 +430,10 @@ class ApiService {
     if (params?.search) q.set('search', params.search);
     if (params?.latestOnly) q.set('latestOnly', 'true');
     return this.request<TWRDocument[]>(`/api/twr?${q.toString()}`);
+  }
+
+  public async getTWRDetails(twrId: string): Promise<TWRDocument & { revisions: DocumentRevisionRecord[] }> {
+    return this.request(`/api/twr/${encodeURIComponent(twrId)}`);
   }
 
   public async getTestSubmissions(params?: {
@@ -414,13 +460,174 @@ class ApiService {
 
   public async fetchTWRBlob(twrId: string, mode: 'download' | 'preview' = 'download'): Promise<Blob> {
     const token = this.getToken();
+    const driveToken = getDriveAccessToken();
     const headers: Record<string, string> = {};
     if (token) headers['Authorization'] = `Bearer ${token}`;
+    if (driveToken) headers['x-google-drive-token'] = driveToken;
     const url = mode === 'preview' ? this.getTWRPreviewUrl(twrId) : this.getTWRDownloadUrl(twrId);
     const res = await fetch(url, { headers });
     if (!res.ok) {
       const errData = await res.json().catch(() => ({ error: res.statusText }));
       throw new Error(errData.error || `Failed to load TWR (${res.status})`);
+    }
+    return res.blob();
+  }
+
+  // Google Drive & Unified Document Center
+  public async syncDriveSessionToken(
+    accessToken: string | null,
+    email?: string | null
+  ): Promise<{ status: DriveConnectionStatus }> {
+    return this.request('/api/drive/session-token', {
+      method: 'POST',
+      body: JSON.stringify({ accessToken, email }),
+    });
+  }
+
+  public async getDriveStatus(): Promise<DriveConnectionStatus> {
+    return this.request<DriveConnectionStatus>('/api/drive/status');
+  }
+
+  public async testDriveConnection(): Promise<DriveConnectionStatus> {
+    return this.request<DriveConnectionStatus>('/api/drive/test', {
+      method: 'POST',
+    });
+  }
+
+  public async initDriveFolders(
+    projectId?: string
+  ): Promise<{ initializedProjects: number; foldersCreated: number; paths: string[] }> {
+    return this.request('/api/drive/init-folders', {
+      method: 'POST',
+      body: JSON.stringify({ projectId }),
+    });
+  }
+
+  public async syncPendingDriveDocs(): Promise<{
+    syncedCount: number;
+    failedCount: number;
+    remainingPending: number;
+  }> {
+    return this.request('/api/drive/sync-pending', {
+      method: 'POST',
+    });
+  }
+
+  public async getDocumentAnalytics(projectId?: string): Promise<DocumentAnalyticsSummary> {
+    const q = projectId && projectId !== 'All' ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    return this.request<DocumentAnalyticsSummary>(`/api/documents/analytics${q}`);
+  }
+
+  public async getDocuments(params?: {
+    sectionType?: DocumentSectionType | 'All';
+    category?: string;
+    projectId?: string;
+    discipline?: string;
+    atpCode?: string;
+    testStage?: string;
+    equipmentTag?: string;
+    uploadedBy?: string;
+    search?: string;
+    latestOnly?: boolean;
+  }): Promise<ProjectDocument[]> {
+    const q = new URLSearchParams();
+    if (params?.sectionType && params.sectionType !== 'All') q.set('sectionType', params.sectionType);
+    if (params?.category && params.category !== 'All') q.set('category', params.category);
+    if (params?.projectId && params.projectId !== 'All') q.set('projectId', params.projectId);
+    if (params?.discipline && params.discipline !== 'All') q.set('discipline', params.discipline);
+    if (params?.atpCode && params.atpCode !== 'All') q.set('atpCode', params.atpCode);
+    if (params?.testStage && params.testStage !== 'All') q.set('testStage', params.testStage);
+    if (params?.equipmentTag && params.equipmentTag !== 'All') q.set('equipmentTag', params.equipmentTag);
+    if (params?.uploadedBy && params.uploadedBy !== 'All') q.set('uploadedBy', params.uploadedBy);
+    if (params?.search) q.set('search', params.search);
+    if (params?.latestOnly) q.set('latestOnly', 'true');
+    return this.request<ProjectDocument[]>(`/api/documents?${q.toString()}`);
+  }
+
+  public async uploadDocument(payload: {
+    sectionType: DocumentSectionType;
+    category?: DocumentCategory;
+    projectId: string;
+    assignmentId?: string;
+    equipmentId?: string;
+    equipmentTag?: string;
+    equipmentName?: string;
+    discipline?: string;
+    atpCode?: string;
+    atpSubType?: ATPSubType;
+    atpName?: string;
+    atpReference?: string;
+    testStage?: TestStage;
+    twrReferenceNumber?: string;
+    documentDate?: string;
+    originalFileName: string;
+    fileType: string;
+    contentBase64: string;
+    remarks?: string;
+    tags?: string[];
+  }): Promise<{ document: ProjectDocument; revision: DocumentRevisionRecord }> {
+    return this.request('/api/documents/upload', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  public async getDocumentDetails(
+    docId: string
+  ): Promise<{ document: ProjectDocument; revisions: DocumentRevisionRecord[] }> {
+    return this.request(`/api/documents/${encodeURIComponent(docId)}`);
+  }
+
+  public async getDocumentRevisions(docId: string): Promise<DocumentRevisionRecord[]> {
+    return this.request<DocumentRevisionRecord[]>(`/api/documents/${encodeURIComponent(docId)}/revisions`);
+  }
+
+  public async replaceDocument(
+    docId: string,
+    payload: {
+      originalFileName: string;
+      fileType: string;
+      contentBase64: string;
+      remarks?: string;
+      documentDate?: string;
+    }
+  ): Promise<{ document: ProjectDocument; revision: DocumentRevisionRecord }> {
+    return this.request(`/api/documents/${encodeURIComponent(docId)}/replace`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  public async restoreDocumentRevision(
+    docId: string,
+    revisionNumber: number
+  ): Promise<{ document: ProjectDocument; revision: DocumentRevisionRecord }> {
+    return this.request(`/api/documents/${encodeURIComponent(docId)}/restore`, {
+      method: 'POST',
+      body: JSON.stringify({ revisionNumber }),
+    });
+  }
+
+  public async deleteDocument(
+    docId: string,
+    trashDrive = true
+  ): Promise<{ success: boolean; message: string }> {
+    return this.request(`/api/documents/${encodeURIComponent(docId)}?trashDrive=${trashDrive ? 'true' : 'false'}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public async fetchDocumentBlob(docId: string, mode: 'download' | 'preview' = 'preview'): Promise<Blob> {
+    const token = this.getToken();
+    const driveToken = getDriveAccessToken();
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    if (driveToken) headers['x-google-drive-token'] = driveToken;
+    const url = `/api/documents/${encodeURIComponent(docId)}/${mode === 'preview' ? 'preview' : 'download'}`;
+    const res = await fetch(url, { headers });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({ error: res.statusText }));
+      throw new Error(errData.error || `Failed to load document (${res.status})`);
     }
     return res.blob();
   }

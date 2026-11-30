@@ -16,6 +16,7 @@ import {
   EquipmentItem,
   NotificationItem,
   Project,
+  ProjectDocument,
   SystemSettings,
   TWRDocument,
   TaskAssignment,
@@ -23,6 +24,7 @@ import {
   TestSubmissionRevision,
   User,
 } from '../types';
+import { computeEquipmentATPStageWorkflowMap } from '../utils/atpStageWorkflow';
 import { api } from '../services/api';
 
 interface RealtimeContextType {
@@ -39,6 +41,7 @@ interface RealtimeContextType {
   approvals: AdminApproval[];
   checklists: Checklist[];
   twrDocuments: TWRDocument[];
+  projectDocuments: ProjectDocument[];
   testSubmissions: TestSubmissionRevision[];
   equipmentHistory: EquipmentHistoryEntry[];
   totalCASCount: number;
@@ -68,6 +71,7 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [approvals, setApprovals] = useState<AdminApproval[]>([]);
   const [checklists, setChecklists] = useState<Checklist[]>([]);
   const [twrDocuments, setTwrDocuments] = useState<TWRDocument[]>([]);
+  const [projectDocuments, setProjectDocuments] = useState<ProjectDocument[]>([]);
   const [testSubmissions, setTestSubmissions] = useState<TestSubmissionRevision[]>([]);
   const [equipmentHistory, setEquipmentHistory] = useState<EquipmentHistoryEntry[]>([]);
   const [totalCASCount, setTotalCASCount] = useState<number>(0);
@@ -187,6 +191,8 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     let fullyPassedAndClosed = 0;
 
     for (const eq of filteredEquipment) {
+      const stageMap = computeEquipmentATPStageWorkflowMap(eq, filteredTasks, approvals, filteredTwrs);
+      const stages = Object.values(stageMap);
       const eqTagUpper = (eq.tag || '').trim().toUpperCase();
       const eqAsgs = filteredTasks.filter(
         (a) =>
@@ -197,6 +203,11 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const conAsgs = eqAsgs.filter((a) => a.testStage === 'Consultant');
 
       const activeInt = intAsgs.filter((a) => a.active !== false);
+      const anyStageUnlocked = stages.some((s) => s.consultantUnlocked);
+      const anyStageReadyForConsultant = stages.some(
+        (s) => s.consultantUnlocked && s.consultantStatus === 'Ready for Inspection — Consultant'
+      );
+
       let intStatus = eq.internalTestStatus || 'Not Started';
       if (intAsgs.length > 0) {
         if (activeInt.some((a) => a.status === 'Submitted for Review')) intStatus = 'Submitted for Internal Review';
@@ -204,24 +215,26 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         else if (activeInt.some((a) => a.status === 'Retest In Progress')) intStatus = 'Retest Required';
         else if (activeInt.some((a) => a.status === 'In Progress')) intStatus = 'In Progress';
         else if (activeInt.some((a) => a.status === 'Assigned' || a.status === 'Accepted' || a.status === 'Rescheduled')) intStatus = 'Assigned';
-        else if (intAsgs.some((a) => isPassStatus(a.status))) intStatus = 'Internal Test — Passed';
+        else if (anyStageUnlocked) intStatus = 'Internal Test — Passed';
         else if (intAsgs.some((a) => a.status === 'Retest Required')) intStatus = 'Retest Required';
         else if (intAsgs.some((a) => a.status === 'Failed')) intStatus = 'Internal Test — Failed';
       }
 
       const activeCon = conAsgs.filter((a) => a.active !== false);
       let conStatus = eq.consultantTestStatus || 'Not Ready';
-      if (intStatus === 'Internal Test — Passed') {
+      if (anyStageUnlocked || conAsgs.length > 0) {
         if (conAsgs.length === 0) {
-          conStatus = 'Ready for Inspection — Consultant';
+          conStatus = anyStageUnlocked ? 'Ready for Inspection — Consultant' : 'Not Ready';
         } else if (activeCon.some((a) => a.status === 'Submitted for Review')) conStatus = 'Submitted for Consultant Review';
         else if (activeCon.some((a) => a.status === 'Returned for Correction')) conStatus = 'Returned for Correction';
         else if (activeCon.some((a) => a.status === 'Retest In Progress')) conStatus = 'Retest Required';
         else if (activeCon.some((a) => a.status === 'In Progress')) conStatus = 'In Progress';
         else if (activeCon.some((a) => a.status === 'Assigned' || a.status === 'Accepted' || a.status === 'Rescheduled')) conStatus = 'Assigned';
+        else if (anyStageReadyForConsultant) conStatus = 'Ready for Inspection — Consultant';
         else if (conAsgs.some((a) => isPassStatus(a.status))) conStatus = 'Consultant Test — Passed';
         else if (conAsgs.some((a) => a.status === 'Retest Required')) conStatus = 'Retest Required';
         else if (conAsgs.some((a) => a.status === 'Failed')) conStatus = 'Consultant Test — Failed';
+        else if (anyStageUnlocked) conStatus = 'Ready for Inspection — Consultant';
       } else {
         conStatus = 'Not Ready';
       }
@@ -241,7 +254,17 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       else if (conStatus === 'Consultant Test — Failed') consultantFailed++;
       else if (conStatus === 'Returned for Correction' || conStatus === 'Retest Required') consultantReturnedOrRetest++;
 
-      if (intStatus === 'Internal Test — Passed' && conStatus === 'Consultant Test — Passed') {
+      const phases = eq.atpPhases && eq.atpPhases.length > 0 ? eq.atpPhases : ['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'];
+      const allRequiredPassed =
+        phases.length > 0 &&
+        phases.every((p) =>
+          p === 'ATP-03'
+            ? stageMap['ATP-03:Cx']?.consultantStatus === 'Consultant Test — Passed' ||
+              stageMap['ATP-03:TAB']?.consultantStatus === 'Consultant Test — Passed' ||
+              stageMap['ATP-03']?.consultantStatus === 'Consultant Test — Passed'
+            : stageMap[p]?.consultantStatus === 'Consultant Test — Passed'
+        );
+      if (allRequiredPassed && conStatus === 'Consultant Test — Passed') {
         fullyPassedAndClosed++;
       }
     }
@@ -304,7 +327,7 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     refreshInFlightRef.current = true;
     try {
-      const [p, u, a, eq, casRes, chkList, twrs, subs, execs, apprs, notifs, sysSet] = await Promise.all([
+      const [p, u, a, eq, casRes, chkList, twrs, projDocs, subs, execs, apprs, notifs, sysSet] = await Promise.all([
         api.getProjects().catch(() => null),
         api.getUsers().catch(() => null),
         api.getAssignments({ projectId: 'All' }).catch(() => null),
@@ -312,6 +335,7 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         api.getCASActivities({ projectId: 'All', limit: 25000 }).catch(() => null),
         api.getChecklists().catch(() => null),
         api.getTWRDocuments().catch(() => null),
+        api.getDocuments().catch(() => null),
         api.getTestSubmissions().catch(() => null),
         api.getExecutions().catch(() => null),
         api.getApprovals().catch(() => null),
@@ -340,6 +364,9 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (Array.isArray(chkList)) setChecklists(chkList);
       if (Array.isArray(twrs)) {
         setTwrDocuments([...twrs].sort((x, y) => (y.uploadedAt || '').localeCompare(x.uploadedAt || '')));
+      }
+      if (Array.isArray(projDocs)) {
+        setProjectDocuments([...projDocs].sort((x, y) => (y.uploadedAt || '').localeCompare(x.uploadedAt || '')));
       }
       if (Array.isArray(subs)) {
         setTestSubmissions([...subs].sort((x, y) => (y.submittedAt || '').localeCompare(x.submittedAt || '')));
@@ -386,6 +413,7 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setApprovals([]);
       setChecklists([]);
       setTwrDocuments([]);
+      setProjectDocuments([]);
       setTestSubmissions([]);
       setEquipmentHistory([]);
       setTotalCASCount(0);
@@ -502,6 +530,7 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         approvals,
         checklists,
         twrDocuments,
+        projectDocuments,
         testSubmissions,
         equipmentHistory,
         totalCASCount,

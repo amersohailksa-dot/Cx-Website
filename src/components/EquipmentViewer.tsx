@@ -14,11 +14,13 @@ import {
   Filter,
   History,
   Layers,
+  Lock,
   MapPin,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
+  Unlock,
   Wrench,
   X,
   XCircle,
@@ -28,6 +30,8 @@ import { useAuth } from '../context/AuthContext';
 import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
 import {
+  ATPCode,
+  ATPSubType,
   CASActivity,
   ConsultantTestStatus,
   Discipline,
@@ -40,11 +44,17 @@ import {
   TestStage,
   TestSubmissionRevision,
 } from '../types';
+import { computeEquipmentATPStageWorkflowMap } from '../utils/atpStageWorkflow';
 
 interface EquipmentViewerProps {
   initialEquipmentId?: string | null;
   onClearInitialEquipment?: () => void;
-  onAssignEquipment?: (equipmentId: string, testStage?: TestStage) => void;
+  onAssignEquipment?: (
+    equipmentId: string,
+    testStage?: TestStage,
+    atpCode?: ATPCode,
+    atpSubType?: ATPSubType
+  ) => void;
 }
 
 export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({
@@ -58,6 +68,7 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({
     tasks: liveTasks,
     casActivities: liveCAS,
     twrDocuments: liveTwrs,
+    approvals: liveApprovals,
     realtimeConnected,
     lastSyncTime,
   } = useRealtime();
@@ -253,14 +264,24 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({
         currentStatus = 'Planned';
       }
 
-      // Compute live two-stage Internal & Consultant Test statuses from live tasks
+      // Compute live per-ATP-stage workflow map and aggregate summaries
+      const stageMap = computeEquipmentATPStageWorkflowMap(
+        eq,
+        liveTasks || [],
+        liveApprovals || [],
+        liveTwrs || []
+      );
+      const stageList = Object.values(stageMap);
       const internalTasks = eqTasks.filter((t) => (t.testStage || 'Internal') === 'Internal');
       const consultantTasks = eqTasks.filter((t) => t.testStage === 'Consultant');
 
+      const anyStageUnlocked = stageList.some((s) => s.consultantUnlocked);
+      const anyStageReadyForConsultant = stageList.some(
+        (s) => s.consultantUnlocked && s.consultantStatus === 'Ready for Inspection — Consultant'
+      );
+
       let internalTestStatus: InternalTestStatus = eq.internalTestStatus || 'Not Started';
-      if (internalTasks.some((t) => t.status === 'Completed–Pass')) {
-        internalTestStatus = 'Internal Test — Passed';
-      } else if (internalTasks.some((t) => t.status === 'Submitted for Review')) {
+      if (internalTasks.some((t) => t.status === 'Submitted for Review')) {
         internalTestStatus = 'Submitted for Internal Review';
       } else if (internalTasks.some((t) => t.status === 'In Progress' || t.status === 'Retest In Progress')) {
         internalTestStatus = 'In Progress';
@@ -272,33 +293,47 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({
         internalTestStatus = 'Internal Test — Failed';
       } else if (internalTasks.some((t) => t.status === 'Assigned' || t.status === 'Accepted')) {
         internalTestStatus = 'Assigned';
-      } else if (internalTasks.length === 0 && !eq.internalTestStatus) {
+      } else if (anyStageUnlocked) {
+        internalTestStatus = 'Internal Test — Passed';
+      } else if (internalTasks.length === 0) {
         internalTestStatus = 'Not Started';
       }
 
-      let consultantTestStatus: ConsultantTestStatus = eq.consultantTestStatus || 'Not Ready';
-      if (internalTestStatus !== 'Internal Test — Passed') {
-        consultantTestStatus = 'Not Ready';
-      } else if (consultantTasks.some((t) => t.status === 'Completed–Pass')) {
-        consultantTestStatus = 'Consultant Test — Passed';
-      } else if (consultantTasks.some((t) => t.status === 'Submitted for Review')) {
-        consultantTestStatus = 'Submitted for Consultant Review';
-      } else if (consultantTasks.some((t) => t.status === 'In Progress' || t.status === 'Retest In Progress')) {
-        consultantTestStatus = 'In Progress';
-      } else if (consultantTasks.some((t) => t.status === 'Returned for Correction')) {
-        consultantTestStatus = 'Returned for Correction';
-      } else if (consultantTasks.some((t) => t.status === 'Retest Required')) {
-        consultantTestStatus = 'Retest Required';
-      } else if (consultantTasks.some((t) => t.status === 'Failed')) {
-        consultantTestStatus = 'Consultant Test — Failed';
-      } else if (consultantTasks.some((t) => t.status === 'Assigned' || t.status === 'Accepted')) {
-        consultantTestStatus = 'Assigned';
-      } else {
-        consultantTestStatus = 'Ready for Inspection — Consultant';
+      let consultantTestStatus: ConsultantTestStatus = 'Not Ready';
+      if (anyStageUnlocked || consultantTasks.length > 0) {
+        if (consultantTasks.some((t) => t.status === 'Submitted for Review')) {
+          consultantTestStatus = 'Submitted for Consultant Review';
+        } else if (consultantTasks.some((t) => t.status === 'In Progress' || t.status === 'Retest In Progress')) {
+          consultantTestStatus = 'In Progress';
+        } else if (consultantTasks.some((t) => t.status === 'Returned for Correction')) {
+          consultantTestStatus = 'Returned for Correction';
+        } else if (consultantTasks.some((t) => t.status === 'Retest Required')) {
+          consultantTestStatus = 'Retest Required';
+        } else if (consultantTasks.some((t) => t.status === 'Failed')) {
+          consultantTestStatus = 'Consultant Test — Failed';
+        } else if (consultantTasks.some((t) => t.status === 'Assigned' || t.status === 'Accepted')) {
+          consultantTestStatus = 'Assigned';
+        } else if (anyStageReadyForConsultant) {
+          consultantTestStatus = 'Ready for Inspection — Consultant';
+        } else if (consultantTasks.some((t) => t.status === 'Completed–Pass')) {
+          consultantTestStatus = 'Consultant Test — Passed';
+        } else if (anyStageUnlocked) {
+          consultantTestStatus = 'Ready for Inspection — Consultant';
+        }
       }
 
+      const allRequiredPhasesPassedConsultant =
+        phases.length > 0 &&
+        phases.every((p) =>
+          p === 'ATP-03'
+            ? stageMap['ATP-03:Cx']?.consultantStatus === 'Consultant Test — Passed' ||
+              stageMap['ATP-03:TAB']?.consultantStatus === 'Consultant Test — Passed' ||
+              stageMap['ATP-03']?.consultantStatus === 'Consultant Test — Passed'
+            : stageMap[p]?.consultantStatus === 'Consultant Test — Passed'
+        );
+
       let overallCommissioningStatus: OverallEquipmentStatus = eq.overallCommissioningStatus || 'Planned';
-      if (internalTestStatus === 'Internal Test — Passed' && consultantTestStatus === 'Consultant Test — Passed') {
+      if (allRequiredPhasesPassedConsultant && consultantTestStatus === 'Consultant Test — Passed') {
         overallCommissioningStatus = 'Fully Passed & Closed';
         currentStatus = 'Passed';
       } else if (
@@ -313,7 +348,7 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({
         )
       ) {
         overallCommissioningStatus = 'Consultant Testing';
-      } else if (consultantTestStatus === 'Ready for Inspection — Consultant') {
+      } else if (anyStageReadyForConsultant) {
         overallCommissioningStatus = 'Ready for Inspection — Consultant';
       } else if (internalTasks.length > 0 || internalTestStatus !== 'Not Started') {
         overallCommissioningStatus = 'Internal Testing';
@@ -332,6 +367,7 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({
         ...eq,
         atpPhases: phases,
         atpStatusMap,
+        atpStageWorkflowMap: stageMap,
         passedPhases: passedCount,
         totalPhases,
         progressPercent,
@@ -344,7 +380,7 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({
         latestTwrRevision: latestTwr?.revisionNumber || eq.latestTwrRevision,
       };
     });
-  }, [liveEquipment, equipmentList, liveTasks, liveCAS, liveTwrs, selectedProjectId]);
+  }, [liveEquipment, equipmentList, liveTasks, liveCAS, liveTwrs, liveApprovals, selectedProjectId]);
 
   // High-Level Real-Time Progress Metrics
   const metrics = useMemo(() => {
@@ -978,7 +1014,7 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({
                                 : phaseStatus === 'Failed'
                                 ? 'bg-rose-950/80 text-rose-300 border border-rose-500/50 shadow-sm'
                                 : phaseStatus === 'Testing'
-                                ? 'bg-amber-950/80 text-amber-300 border border-amber-500/50 animate-pulse'
+                                ? 'bg-amber-950/80 text-amber-300 border border-amber-500/50'
                                 : phaseStatus === 'Assigned'
                                 ? 'bg-blue-950/80 text-blue-300 border border-blue-500/50'
                                 : 'bg-slate-800/80 text-slate-400 border border-slate-700/60';
@@ -1169,43 +1205,58 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({
                     </div>
                   </div>
 
-                  {/* Two-Stage Internal vs Consultant Testing Status */}
-                  <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-3 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
-                      <span className="font-mono text-xs font-bold uppercase text-white">
-                        Two-Stage Approval Status
-                      </span>
-                      <span className="font-mono text-[11px] font-bold text-cyan-300">
-                        {selectedDetails.equipment.overallCommissioningStatus || 'Planned'}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                      <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
-                        <div className="text-[11px] text-slate-400">Stage 1 · Internal Test</div>
-                        <div className="mt-1 font-semibold text-white">
-                          {selectedDetails.equipment.internalTestStatus || 'Not Started'}
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
-                        <div className="text-[11px] text-slate-400">Stage 2 · Consultant Test</div>
-                        <div className="mt-1 font-semibold text-indigo-300">
-                          {selectedDetails.equipment.consultantTestStatus || 'Not Ready'}
-                        </div>
-                      </div>
-                    </div>
+                  {/* Two-Stage Per-ATP Approval Summary */}
+                  {(() => {
+                    const liveStageMap = computeEquipmentATPStageWorkflowMap(
+                      selectedDetails.equipment,
+                      selectedDetails.assignments,
+                      liveApprovals || [],
+                      selectedDetails.twrDocuments || []
+                    );
+                    const stageMap = {
+                      ...(selectedDetails.equipment.atpStageWorkflowMap || {}),
+                      ...liveStageMap,
+                    };
+                    const allStages = Object.values(stageMap);
+                    const unlockedCount = allStages.filter((s) => s.consultantUnlocked).length;
+                    const consultantPassedCount = allStages.filter(
+                      (s) => s.consultantStatus === 'Consultant Test — Passed'
+                    ).length;
 
-                    {onAssignEquipment &&
-                      selectedDetails.equipment.internalTestStatus === 'Internal Test — Passed' &&
-                      selectedDetails.equipment.consultantTestStatus === 'Ready for Inspection — Consultant' && (
-                        <button
-                          type="button"
-                          onClick={() => onAssignEquipment(selectedDetails.equipment.id, 'Consultant')}
-                          className="w-full rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-500 transition-colors"
-                        >
-                          Assign Stage 2: Consultant Test
-                        </button>
-                      )}
-                  </div>
+                    return (
+                      <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                          <span className="font-mono text-xs font-bold uppercase text-white">
+                            Per-ATP Stage Unlocking Summary
+                          </span>
+                          <span className="font-mono text-[11px] font-bold text-cyan-300">
+                            {unlockedCount} of {allStages.length} Stages Consultant-Unlocked
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                            <div className="text-[11px] text-slate-400">Stage 1 · Internal Testing</div>
+                            <div className="mt-1 font-semibold text-white">
+                              {selectedDetails.equipment.internalTestStatus || 'Not Started'}
+                            </div>
+                          </div>
+                          <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                            <div className="text-[11px] text-slate-400">Stage 2 · Consultant Testing</div>
+                            <div className="mt-1 font-semibold text-indigo-300">
+                              {consultantPassedCount > 0
+                                ? `${consultantPassedCount} ATP Stage(s) Consultant Passed`
+                                : unlockedCount > 0
+                                ? `${unlockedCount} ATP Stage(s) Ready`
+                                : 'All ATP Stages Locked'}
+                            </div>
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-slate-400">
+                          Each ATP stage unlocks individually for Consultant Testing only after that exact ATP stage passes Internal testing and receives Administrator approval. Use the per-stage controls below.
+                        </p>
+                      </div>
+                    );
+                  })()}
 
                   {/* TWR — Consultant Test Revisions */}
                   {selectedDetails.twrDocuments && selectedDetails.twrDocuments.length > 0 && (
@@ -1255,86 +1306,170 @@ export const EquipmentViewer: React.FC<EquipmentViewerProps> = ({
                     </div>
                   )}
 
-                  {/* ATP Lifecycle Progression */}
+                  {/* Independent Per-ATP Stage Workflow Progression */}
                   <div>
                     <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono mb-3">
-                      Commissioning Protocol Progression (ATP-01 to ATP-05)
+                      Individual ATP Stage Commissioning Workflow
                     </h4>
-                    <div className="space-y-2">
-                      {(
-                        selectedDetails.equipment.atpPhases || [
-                          'ATP-01',
-                          'ATP-02',
-                          'ATP-03',
-                          'ATP-04',
-                          'ATP-05',
-                        ]
-                      ).map((phase) => {
-                        const phaseStatus = selectedDetails.equipment.atpStatusMap?.[phase] || 'Planned';
-                        const matchingAsg = selectedDetails.assignments.find((a) => a.atpCode === phase);
+                    <div className="space-y-2.5">
+                      {(() => {
+                        const liveStageMap = computeEquipmentATPStageWorkflowMap(
+                          selectedDetails.equipment,
+                          selectedDetails.assignments,
+                          liveApprovals || [],
+                          selectedDetails.twrDocuments || []
+                        );
+                        const stageMap = {
+                          ...(selectedDetails.equipment.atpStageWorkflowMap || {}),
+                          ...liveStageMap,
+                        };
+                        const stageRows = Object.values(stageMap);
 
-                        return (
-                          <div
-                            key={phase}
-                            className={`flex items-center justify-between rounded-xl border p-3 text-xs transition-all ${
-                              phaseStatus === 'Passed'
-                                ? 'border-emerald-500/40 bg-emerald-950/20'
-                                : phaseStatus === 'Failed'
-                                ? 'border-rose-500/40 bg-rose-950/20'
-                                : phaseStatus === 'Testing'
-                                ? 'border-amber-500/40 bg-amber-950/20'
-                                : phaseStatus === 'Assigned'
-                                ? 'border-blue-500/40 bg-blue-950/20'
-                                : 'border-slate-800 bg-slate-950/40'
-                            }`}
-                          >
-                            <div className="flex items-center space-x-2.5">
-                              <span
-                                className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold border ${
-                                  phaseStatus === 'Passed'
-                                    ? 'bg-emerald-950 text-emerald-400 border-emerald-800/40'
-                                    : phaseStatus === 'Failed'
-                                    ? 'bg-rose-950 text-rose-400 border-rose-800/40'
-                                    : phaseStatus === 'Testing'
-                                    ? 'bg-amber-950 text-amber-400 border-amber-800/40'
-                                    : phaseStatus === 'Assigned'
-                                    ? 'bg-blue-950 text-blue-400 border-blue-800/40'
-                                    : 'bg-slate-800 text-slate-400 border-slate-700'
-                                }`}
-                              >
-                                {phase}
-                              </span>
-                              <span className="font-medium text-slate-200">
-                                {phase === 'ATP-01'
-                                  ? 'Installation Acceptance (IAT)'
-                                  : phase === 'ATP-02'
-                                  ? 'Pre-Commissioning Static Checks'
-                                  : phase === 'ATP-03'
-                                  ? 'Cx Functional & TAB Testing'
-                                  : phase === 'ATP-04'
-                                  ? 'Inter-System Interface Verification'
-                                  : 'Cause & Effect / Integrated Systems'}
-                              </span>
-                            </div>
+                        return stageRows.map((st) => {
+                          const label =
+                            st.atpCode === 'ATP-01'
+                              ? 'Installation Acceptance (IAT)'
+                              : st.atpCode === 'ATP-02'
+                              ? 'Pre-Commissioning Static Checks'
+                              : st.atpCode === 'ATP-03' && st.atpSubType === 'TAB'
+                              ? 'Testing, Adjusting & Balancing (TAB)'
+                              : st.atpCode === 'ATP-03'
+                              ? 'Functional Performance Testing (Cx)'
+                              : st.atpCode === 'ATP-04'
+                              ? 'Inter-System Interface Verification'
+                              : 'Cause & Effect / Integrated Systems';
 
-                            <span
-                              className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold font-mono border ${
-                                phaseStatus === 'Passed'
-                                  ? 'bg-emerald-950 text-emerald-300 border-emerald-500/40'
-                                  : phaseStatus === 'Failed'
-                                  ? 'bg-rose-950 text-rose-300 border-rose-500/40'
-                                  : phaseStatus === 'Testing'
-                                  ? 'bg-amber-950 text-amber-300 border-amber-500/40 animate-pulse'
-                                  : phaseStatus === 'Assigned'
-                                  ? 'bg-blue-950 text-blue-300 border-blue-500/40'
-                                  : 'bg-slate-800 text-slate-400 border-slate-700'
+                          const stageBadge = st.atpSubType ? `${st.atpCode} · ${st.atpSubType}` : st.atpCode;
+                          const canAssignInternal =
+                            !st.consultantUnlocked &&
+                            !['Assigned', 'In Progress', 'Submitted for Internal Review', 'Returned for Correction'].includes(
+                              st.internalStatus
+                            );
+                          const canAssignConsultant =
+                            st.consultantUnlocked &&
+                            st.consultantStatus === 'Ready for Inspection — Consultant';
+
+                          return (
+                            <div
+                              key={st.stageKey}
+                              className={`rounded-xl border p-3.5 text-xs space-y-2.5 ${
+                                st.consultantStatus === 'Consultant Test — Passed'
+                                  ? 'border-emerald-500/40 bg-emerald-950/20'
+                                  : st.consultantUnlocked
+                                  ? 'border-indigo-500/40 bg-indigo-950/15'
+                                  : st.internalStatus === 'Internal Test — Failed' ||
+                                    st.internalStatus === 'Returned for Correction'
+                                  ? 'border-rose-500/40 bg-rose-950/15'
+                                  : 'border-slate-800 bg-slate-950/40'
                               }`}
                             >
-                              {phaseStatus} {matchingAsg ? `(${matchingAsg.status})` : ''}
-                            </span>
-                          </div>
-                        );
-                      })}
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="rounded px-2 py-0.5 font-mono text-[11px] font-bold border bg-slate-900 text-cyan-300 border-slate-700 whitespace-nowrap">
+                                    {stageBadge}
+                                  </span>
+                                  <span className="font-semibold text-slate-200 truncate">{label}</span>
+                                </div>
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] font-bold border whitespace-nowrap ${
+                                    st.consultantStatus === 'Consultant Test — Passed'
+                                      ? 'bg-emerald-950 text-emerald-300 border-emerald-500/40'
+                                      : st.consultantUnlocked
+                                      ? 'bg-indigo-950 text-indigo-300 border-indigo-500/40'
+                                      : 'bg-slate-900 text-slate-400 border-slate-700'
+                                  }`}
+                                >
+                                  {st.consultantUnlocked ? (
+                                    <Unlock className="h-3 w-3 text-emerald-400" />
+                                  ) : (
+                                    <Lock className="h-3 w-3 text-amber-400" />
+                                  )}
+                                  <span>
+                                    {st.consultantStatus === 'Consultant Test — Passed'
+                                      ? 'Consultant Passed'
+                                      : st.consultantUnlocked
+                                      ? 'Consultant Unlocked'
+                                      : 'Consultant Locked'}
+                                  </span>
+                                </span>
+                              </div>
+
+                              <div className="grid grid-cols-3 gap-2 text-[11px]">
+                                <div className="rounded-lg bg-slate-900/70 border border-slate-800 px-2.5 py-1.5">
+                                  <div className="text-slate-500">Internal Test</div>
+                                  <div className="font-semibold text-slate-200 truncate">{st.internalStatus}</div>
+                                </div>
+                                <div className="rounded-lg bg-slate-900/70 border border-slate-800 px-2.5 py-1.5">
+                                  <div className="text-slate-500">Admin Approval</div>
+                                  <div className="font-semibold text-slate-200 truncate">
+                                    {st.internalAdminDecision || 'Pending'}
+                                  </div>
+                                </div>
+                                <div className="rounded-lg bg-slate-900/70 border border-slate-800 px-2.5 py-1.5">
+                                  <div className="text-slate-500">Consultant Test</div>
+                                  <div
+                                    className={`font-semibold truncate ${
+                                      st.consultantUnlocked ? 'text-indigo-300' : 'text-amber-300'
+                                    }`}
+                                  >
+                                    {st.consultantUnlocked ? st.consultantStatus : 'Locked'}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                <span className="text-[11px] text-slate-400">{st.consultantUnlockReason}</span>
+                                {onAssignEquipment && (
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {canAssignInternal && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onAssignEquipment(
+                                            selectedDetails.equipment.id,
+                                            'Internal',
+                                            st.atpCode,
+                                            st.atpSubType
+                                          )
+                                        }
+                                        className="rounded-lg border border-cyan-500/40 bg-cyan-950/60 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-900/60 whitespace-nowrap"
+                                      >
+                                        Assign Internal
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={!canAssignConsultant}
+                                      onClick={() =>
+                                        onAssignEquipment(
+                                          selectedDetails.equipment.id,
+                                          'Consultant',
+                                          st.atpCode,
+                                          st.atpSubType
+                                        )
+                                      }
+                                      title={st.consultantUnlockReason}
+                                      className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                                        canAssignConsultant
+                                          ? 'bg-indigo-600 text-white hover:bg-indigo-500'
+                                          : 'border border-slate-800 bg-slate-900 text-slate-500 cursor-not-allowed'
+                                      }`}
+                                    >
+                                      {st.consultantStatus === 'Consultant Test — Passed'
+                                        ? 'Consultant Passed'
+                                        : st.consultantUnlocked
+                                        ? st.consultantStatus === 'Ready for Inspection — Consultant'
+                                          ? 'Assign Consultant'
+                                          : 'Consultant Active'
+                                        : 'Consultant Locked'}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        });
+                      })()}
                     </div>
                   </div>
 

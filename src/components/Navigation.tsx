@@ -9,6 +9,7 @@ import {
   FileSpreadsheet,
   FolderKanban,
   FolderOpen,
+  HardDrive,
   History,
   LayoutDashboard,
   PlusCircle,
@@ -60,6 +61,7 @@ export const Navigation: React.FC<NavigationProps> = ({ currentTab, setCurrentTa
     { id: 'cas', label: 'CAS Master Schedule', icon: FileSpreadsheet },
     { id: 'equipment', label: eqLabel, icon: Wrench },
     { id: 'twr-repository', label: 'TWR Document Repository', icon: FolderOpen, badge: pendingTwrCount },
+    { id: 'documents', label: 'Document Center', icon: HardDrive },
     { id: 'schedule', label: 'Schedule Calendar', icon: Calendar },
     { id: 'checklists', label: 'Checklists & Protocols', icon: CheckSquare },
     { id: 'reports', label: 'Reports & Export', icon: BarChart3 },
@@ -72,6 +74,7 @@ export const Navigation: React.FC<NavigationProps> = ({ currentTab, setCurrentTa
     { id: 'my-tasks', label: 'My Assigned Tasks', icon: ClipboardList },
     { id: 'schedule', label: 'Schedule Calendar', icon: Calendar },
     { id: 'equipment', label: eqLabel, icon: Wrench },
+    { id: 'documents', label: 'Document Center', icon: HardDrive },
     { id: 'checklists', label: 'Reference Checklists', icon: CheckSquare },
     { id: 'settings', label: 'Settings & Preferences', icon: Sliders },
   ];

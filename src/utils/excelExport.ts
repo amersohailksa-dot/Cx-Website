@@ -143,16 +143,20 @@ export function buildCommissioningWorkbook({
     'Consultant Test Approval Date',
     'Consultant Test Remarks',
     'TWR File Name',
+    'TWR Reference No.',
+    'ATP Stage',
     'TWR Revision',
     'TWR Upload Date',
     'TWR Uploaded By',
     'TWR Download Link',
+    'Google Drive Folder / Link',
     'Overall Equipment Status',
   ];
 
   const rows: any[][] = [headers];
   const hyperlinkCells: Array<{ rowIdx: number; colIdx: number; target: string; tooltip: string }> = [];
   const twrColIdx = headers.indexOf('TWR Download Link');
+  const driveLinkColIdx = headers.indexOf('Google Drive Folder / Link');
 
   equipment.forEach((eq, idx) => {
     const eqTagUpper = (eq.tag || '').trim().toUpperCase();
@@ -222,6 +226,28 @@ export function buildCommissioningWorkbook({
           : latestTwr.approvalStatus;
     }
 
+    const latestTwrStageLabel = latestTwr
+      ? latestTwr.atpCode
+        ? `${latestTwr.atpCode}${latestTwr.atpSubType ? ` (${latestTwr.atpSubType})` : ''}`
+        : latestTwr.testType || ''
+      : '';
+
+    const driveLocationOrLink = latestTwr
+      ? latestTwr.googleDriveWebViewLink ||
+        latestTwr.googleDriveFolderPath ||
+        latestTwr.logicalFolderPath ||
+        ''
+      : '';
+
+    if (latestTwr?.googleDriveWebViewLink && driveLinkColIdx >= 0) {
+      hyperlinkCells.push({
+        rowIdx: idx + 1,
+        colIdx: driveLinkColIdx,
+        target: latestTwr.googleDriveWebViewLink,
+        tooltip: `Open ${latestTwr.originalFileName} in Google Drive`,
+      });
+    }
+
     rows.push([
       eq.tag || '',
       eq.name || '',
@@ -253,10 +279,13 @@ export function buildCommissioningWorkbook({
       latestConSub?.reviewedAt || '',
       latestConSub?.adminRemarks || latestConSub?.remarks || '',
       latestTwr?.originalFileName || 'Not Uploaded',
+      latestTwr?.twrReferenceNumber || '',
+      latestTwrStageLabel,
       latestTwr ? `Rev ${latestTwr.revisionNumber}` : '',
       latestTwr?.uploadedAt || '',
       latestTwr?.uploadedByName || '',
       twrLinkCellText,
+      driveLocationOrLink,
       overallStatus,
     ]);
   });
@@ -275,7 +304,7 @@ export function buildCommissioningWorkbook({
   }
 
   ws['!cols'] = headers.map((h) => {
-    if (h === 'TWR Download Link') return { wch: 52 };
+    if (h === 'TWR Download Link' || h === 'Google Drive Folder / Link') return { wch: 52 };
     if (h === 'Equipment Name' || h === 'TWR File Name') return { wch: 30 };
     if (h.includes('Remarks') || h.includes('Status')) return { wch: 28 };
     if (h.includes('Date')) return { wch: 22 };
@@ -288,32 +317,40 @@ export function buildCommissioningWorkbook({
   // Second sheet: Full Cloud TWR Revision Registry
   const twrHeaders = [
     'TWR ID',
+    'TWR Reference No.',
     'Project Name',
     'Equipment Tag',
     'Equipment Name',
     'Discipline',
+    'ATP Stage',
     'Test Stage',
     'Revision',
     'Latest',
     'File Name',
     'File Type',
     'Size (Bytes)',
+    'Document Date',
     'Uploaded By',
     'Upload Date',
     'Approval Status',
     'Reviewer',
     'Approval Date',
     'Cloud Folder Path',
+    'Google Drive Link',
     'TWR Download Link',
   ];
   const twrRows: any[][] = [twrHeaders];
   const twrSheetLinks: Array<{ rowIdx: number; colIdx: number; target: string; tooltip: string }> = [];
   const twrSheetLinkCol = twrHeaders.indexOf('TWR Download Link');
+  const twrSheetDriveCol = twrHeaders.indexOf('Google Drive Link');
 
   twrDocuments.forEach((doc, idx) => {
     const approved = doc.approvalStatus === 'Consultant Test — Passed';
     const url = `${cleanOrigin}/api/twr/${encodeURIComponent(doc.id)}/download`;
     const linkVal = approved ? url : doc.approvalStatus;
+    const atpStageLabel = doc.atpCode
+      ? `${doc.atpCode}${doc.atpSubType ? ` (${doc.atpSubType})` : ''}`
+      : '';
     if (approved) {
       twrSheetLinks.push({
         rowIdx: idx + 1,
@@ -322,24 +359,36 @@ export function buildCommissioningWorkbook({
         tooltip: `Download ${doc.originalFileName} (Rev ${doc.revisionNumber})`,
       });
     }
+    if (doc.googleDriveWebViewLink && twrSheetDriveCol >= 0) {
+      twrSheetLinks.push({
+        rowIdx: idx + 1,
+        colIdx: twrSheetDriveCol,
+        target: doc.googleDriveWebViewLink,
+        tooltip: `Open ${doc.originalFileName} in Google Drive`,
+      });
+    }
     twrRows.push([
       doc.id,
+      doc.twrReferenceNumber || '',
       doc.projectName || '',
       doc.equipmentTag || '',
       doc.equipmentName || '',
       doc.discipline || '',
+      atpStageLabel,
       doc.testType || 'Consultant Test',
       `Rev ${doc.revisionNumber}`,
       doc.isLatestRevision !== false ? 'Yes' : 'Superseded',
       doc.originalFileName,
       doc.fileType,
       doc.fileSizeBytes,
+      doc.documentDate || '',
       doc.uploadedByName,
       doc.uploadedAt,
       doc.approvalStatus,
       doc.adminReviewerName || '',
       doc.approvalDateTime || '',
-      doc.logicalFolderPath,
+      doc.googleDriveFolderPath || doc.logicalFolderPath,
+      doc.googleDriveWebViewLink || (doc.driveSyncPending ? 'Pending Google Drive Sync' : ''),
       linkVal,
     ]);
   });
@@ -355,7 +404,7 @@ export function buildCommissioningWorkbook({
     }
   }
   twrWs['!cols'] = twrHeaders.map((h) => {
-    if (h === 'Cloud Folder Path' || h === 'TWR Download Link') return { wch: 52 };
+    if (h === 'Cloud Folder Path' || h === 'TWR Download Link' || h === 'Google Drive Link') return { wch: 52 };
     if (h === 'File Name' || h === 'Approval Status') return { wch: 28 };
     return { wch: 18 };
   });

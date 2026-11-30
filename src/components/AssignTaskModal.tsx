@@ -9,34 +9,46 @@ import {
   FileCheck2,
   FileText,
   Layers,
+  Lock,
   MapPin,
   Plus,
   ShieldAlert,
   Sparkles,
   Trash2,
+  Unlock,
   User,
   Wrench,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useRealtime } from '../context/RealtimeContext';
 import { api } from '../services/api';
 import {
+  ATPCode,
+  ATPSubType,
   CASActivity,
   Checklist,
   ChecklistItem,
   Discipline,
   EquipmentItem,
+  formatATPStageLabel,
   Priority,
   Project,
   TestStage,
   User as UserType,
 } from '../types';
+import {
+  computeEquipmentATPStageWorkflowMap,
+  getATPStageState,
+} from '../utils/atpStageWorkflow';
 
 interface AssignTaskModalProps {
   onClose: () => void;
   onSuccess: () => void;
   initialEquipmentId?: string | null;
   initialTestStage?: TestStage;
+  initialAtpCode?: ATPCode;
+  initialAtpSubType?: ATPSubType;
 }
 
 export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({
@@ -44,8 +56,11 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({
   onSuccess,
   initialEquipmentId,
   initialTestStage,
+  initialAtpCode,
+  initialAtpSubType,
 }) => {
   const { broadcastRefresh, selectedProjectId } = useAuth();
+  const { tasks: liveTasks, approvals: liveApprovals, twrDocuments: liveTwrs } = useRealtime();
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,8 +80,8 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({
   const [equipmentId, setEquipmentId] = useState<string>('');
   const [testStage, setTestStage] = useState<TestStage>(initialTestStage || 'Internal');
   const [location, setLocation] = useState<string>('');
-  const [atpCode, setAtpCode] = useState<'ATP-01' | 'ATP-02' | 'ATP-03' | 'ATP-04' | 'ATP-05'>('ATP-02');
-  const [atpSubType, setAtpSubType] = useState<'Cx' | 'TAB'>('Cx');
+  const [atpCode, setAtpCode] = useState<'ATP-01' | 'ATP-02' | 'ATP-03' | 'ATP-04' | 'ATP-05'>(initialAtpCode || 'ATP-02');
+  const [atpSubType, setAtpSubType] = useState<'Cx' | 'TAB'>(initialAtpSubType === 'TAB' ? 'TAB' : 'Cx');
   const [casActivityId, setCasActivityId] = useState<string>('');
   const [checklistMode, setChecklistMode] = useState<'existing' | 'custom'>('existing');
   const [checklistId, setChecklistId] = useState<string>('');
@@ -312,11 +327,22 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({
     const selectedProj = projects.find((p) => p.id === projectId);
     const selectedBld = buildings.find((b) => b.id === buildingId);
 
-    if (
-      testStage === 'Consultant' &&
-      selectedEq?.internalTestStatus !== 'Internal Test — Passed'
-    ) {
-      setError('Internal Test must be Admin Approved as PASS before assigning a Consultant Test for this equipment.');
+    const activeStageMap = selectedEq
+      ? computeEquipmentATPStageWorkflowMap(selectedEq, liveTasks, liveApprovals, liveTwrs)
+      : {};
+    const mergedStageMap = { ...(selectedEq?.atpStageWorkflowMap || {}), ...activeStageMap };
+    const selectedStageState = getATPStageState(
+      mergedStageMap,
+      atpCode,
+      atpCode === 'ATP-03' ? atpSubType : null
+    );
+    const stageLabel = formatATPStageLabel(atpCode, atpCode === 'ATP-03' ? atpSubType : null);
+
+    if (testStage === 'Consultant' && !selectedStageState?.consultantUnlocked) {
+      setError(
+        selectedStageState?.consultantUnlockReason ||
+          `Internal Test for ${stageLabel} must be Admin Approved as PASS before assigning Consultant Testing for ${stageLabel}.`
+      );
       return;
     }
 
@@ -505,24 +531,44 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({
             </select>
           </div>
 
-          {/* Two-Stage Testing Workflow Selector: Internal Test vs Consultant Test */}
+          {/* Two-Stage Testing Workflow Selector: Internal Test vs Consultant Test (Per-ATP-Stage) */}
           {(() => {
             const selectedEq = allEquipment.find((e) => e.id === equipmentId);
-            const internalStatus = selectedEq?.internalTestStatus || 'Not Started';
-            const consultantStatus = selectedEq?.consultantTestStatus || 'Not Ready';
-            const consultantUnlocked = internalStatus === 'Internal Test — Passed';
+            const liveStageMap = selectedEq
+              ? computeEquipmentATPStageWorkflowMap(selectedEq, liveTasks, liveApprovals, liveTwrs)
+              : {};
+            const stageMap = { ...(selectedEq?.atpStageWorkflowMap || {}), ...liveStageMap };
+            const currentStageState = getATPStageState(
+              stageMap,
+              atpCode,
+              atpCode === 'ATP-03' ? atpSubType : null
+            );
+            const stageLabel = formatATPStageLabel(atpCode, atpCode === 'ATP-03' ? atpSubType : null);
+            const internalStatus = currentStageState?.internalStatus || 'Not Started';
+            const consultantStatus = currentStageState?.consultantStatus || 'Not Ready';
+            const consultantUnlocked = !!currentStageState?.consultantUnlocked;
 
             return (
               <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-xs font-semibold text-slate-200">
-                    Testing &amp; Approval Stage:
+                    Testing &amp; Approval Stage ({stageLabel}):
                   </label>
                   {selectedEq && (
-                    <div className="flex items-center gap-2 text-[11px] text-slate-400">
-                      <span>Internal: <strong className={consultantUnlocked ? 'text-emerald-400' : 'text-slate-200'}>{internalStatus}</strong></span>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                      <span>
+                        {stageLabel} Internal:{' '}
+                        <strong className={consultantUnlocked ? 'text-emerald-400' : 'text-slate-200'}>
+                          {internalStatus}
+                        </strong>
+                      </span>
                       <span aria-hidden="true">·</span>
-                      <span>Consultant: <strong className={consultantUnlocked ? 'text-cyan-300' : 'text-slate-400'}>{consultantStatus}</strong></span>
+                      <span>
+                        Consultant:{' '}
+                        <strong className={consultantUnlocked ? 'text-cyan-300' : 'text-amber-300'}>
+                          {consultantUnlocked ? consultantStatus : 'Locked'}
+                        </strong>
+                      </span>
                     </div>
                   )}
                 </div>
@@ -540,7 +586,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({
                   >
                     <span className="text-xs font-bold">Stage 1: Internal Test</span>
                     <span className="mt-0.5 text-[11px] text-slate-400">
-                      Team commissioning verification prior to consultant witness inspection.
+                      Team commissioning verification prior to Consultant testing for {stageLabel}.
                     </span>
                   </button>
 
@@ -556,9 +602,16 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({
                         : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
                     }`}
                   >
-                    <span className="text-xs font-bold">Stage 2: Consultant Test (TWR Required)</span>
+                    <span className="text-xs font-bold flex items-center gap-1.5">
+                      {consultantUnlocked ? (
+                        <Unlock className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : (
+                        <Lock className="h-3.5 w-3.5 text-amber-400" />
+                      )}
+                      <span>Stage 2: Consultant Test (TWR Required)</span>
+                    </span>
                     <span className="mt-0.5 text-[11px] text-slate-400">
-                      Requires Internal Test — Passed and mandatory TWR document attachment.
+                      Unlocks individually per ATP stage only after {stageLabel} Internal Test is Admin-Approved Pass.
                     </span>
                   </button>
                 </div>
@@ -567,9 +620,9 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({
                   <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
                     <ShieldAlert className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
                     <div>
-                      <strong>Consultant Stage Locked:</strong> Current Internal Test status is{' '}
-                      <span className="font-mono underline">{internalStatus}</span>. Admin must approve Internal Test as{' '}
-                      <strong>Pass</strong> before Consultant Testing can be assigned.
+                      <strong>{stageLabel} Consultant Stage Locked:</strong>{' '}
+                      {currentStageState?.consultantUnlockReason ||
+                        `Internal Test for ${stageLabel} is ${internalStatus}. Admin must approve ${stageLabel} Internal Test as Pass before Consultant Testing for ${stageLabel} unlocks.`}
                     </div>
                   </div>
                 )}
@@ -578,7 +631,9 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({
                   <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
                     <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
                     <span>
-                      Internal Test passed — unit is <strong>Ready for Inspection — Consultant</strong>. Technician will be required to upload <strong>TWR — Consultant Test</strong> before submitting Pass.
+                      <strong>{stageLabel}</strong> Internal Test passed &amp; Admin-approved —{' '}
+                      <strong>Consultant Testing unlocked for {stageLabel}</strong>. Technician must upload{' '}
+                      <strong>TWR — Consultant Test</strong> before submitting Pass.
                     </span>
                   </div>
                 )}
@@ -608,63 +663,121 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({
             </div>
           </div>
 
-          {/* Commissioning Test ATP Stage */}
-          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 space-y-3">
-            <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1">
-                Commissioning Stage (ATP Protocol):
-              </label>
-              <div className="grid grid-cols-5 gap-1.5">
-                {(['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'] as const).map((code) => (
-                  <button
-                    key={code}
-                    type="button"
-                    onClick={() => setAtpCode(code)}
-                    className={`rounded-lg py-1.5 font-mono text-xs font-bold transition-all ${
-                      atpCode === code
-                        ? 'bg-cyan-500 text-slate-950 shadow-sm'
-                        : 'border border-slate-800 bg-slate-900 text-slate-400 hover:bg-slate-800'
-                    }`}
-                  >
-                    {code}
-                  </button>
-                ))}
-              </div>
-            </div>
+          {/* Commissioning Test ATP Stage (Per-Stage Consultant Unlock Status) */}
+          {(() => {
+            const selectedEq = allEquipment.find((e) => e.id === equipmentId);
+            const liveStageMap = selectedEq
+              ? computeEquipmentATPStageWorkflowMap(selectedEq, liveTasks, liveApprovals, liveTwrs)
+              : {};
+            const stageMap = { ...(selectedEq?.atpStageWorkflowMap || {}), ...liveStageMap };
 
-            {/* If ATP-03, select Cx vs TAB */}
-            {atpCode === 'ATP-03' && (
-              <div className="pt-2 border-t border-slate-800">
-                <label className="block text-xs font-semibold text-cyan-300 mb-1">
-                  Select ATP-03 Activity Sub-Type (Cx vs TAB):
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setAtpSubType('Cx')}
-                    className={`rounded-lg py-2 text-xs font-bold transition-all ${
-                      atpSubType === 'Cx'
-                        ? 'bg-cyan-500 text-slate-950'
-                        : 'border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
-                    }`}
-                  >
-                    Cx (Functional Performance Testing)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAtpSubType('TAB')}
-                    className={`rounded-lg py-2 text-xs font-bold transition-all ${
-                      atpSubType === 'TAB'
-                        ? 'bg-cyan-500 text-slate-950'
-                        : 'border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
-                    }`}
-                  >
-                    TAB (Testing, Adjusting &amp; Balancing)
-                  </button>
+            return (
+              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 space-y-3">
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-semibold text-slate-300">
+                      Commissioning Stage (ATP Protocol):
+                    </label>
+                    {selectedEq && (
+                      <span className="text-[11px] font-mono text-slate-400">
+                        Each ATP stage unlocks independently for Consultant
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {(['ATP-01', 'ATP-02', 'ATP-03', 'ATP-04', 'ATP-05'] as const).map((code) => {
+                      const st =
+                        code === 'ATP-03'
+                          ? stageMap['ATP-03:Cx'] || stageMap['ATP-03:TAB'] || stageMap['ATP-03']
+                          : stageMap[code];
+                      const unlocked =
+                        code === 'ATP-03'
+                          ? !!(
+                              stageMap['ATP-03:Cx']?.consultantUnlocked ||
+                              stageMap['ATP-03:TAB']?.consultantUnlocked ||
+                              stageMap['ATP-03']?.consultantUnlocked
+                            )
+                          : !!st?.consultantUnlocked;
+
+                      return (
+                        <button
+                          key={code}
+                          type="button"
+                          onClick={() => setAtpCode(code)}
+                          className={`flex flex-col items-center rounded-lg py-1.5 px-1 font-mono text-xs font-bold transition-all ${
+                            atpCode === code
+                              ? 'bg-cyan-500 text-slate-950 shadow-sm'
+                              : 'border border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                          }`}
+                        >
+                          <span>{code}</span>
+                          {selectedEq && (
+                            <span
+                              className={`mt-0.5 text-[9px] font-semibold ${
+                                atpCode === code
+                                  ? 'text-slate-900'
+                                  : unlocked
+                                  ? 'text-emerald-400'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              {unlocked ? 'Cx Unlocked' : st?.internalStatus === 'Submitted for Internal Review' ? 'Pending Appr' : 'Cx Locked'}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
+
+                {/* If ATP-03, select Cx vs TAB */}
+                {atpCode === 'ATP-03' && (
+                  <div className="pt-2 border-t border-slate-800">
+                    <label className="block text-xs font-semibold text-cyan-300 mb-1">
+                      Select ATP-03 Activity Sub-Type (Cx vs TAB):
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(['Cx', 'TAB'] as const).map((sub) => {
+                        const subState = stageMap[`ATP-03:${sub}`];
+                        const subUnlocked = !!subState?.consultantUnlocked;
+                        return (
+                          <button
+                            key={sub}
+                            type="button"
+                            onClick={() => setAtpSubType(sub)}
+                            className={`rounded-lg py-2 px-3 text-xs font-bold transition-all flex items-center justify-between ${
+                              atpSubType === sub
+                                ? 'bg-cyan-500 text-slate-950'
+                                : 'border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                            }`}
+                          >
+                            <span>
+                              {sub === 'Cx'
+                                ? 'Cx (Functional Performance)'
+                                : 'TAB (Testing & Balancing)'}
+                            </span>
+                            {selectedEq && (
+                              <span
+                                className={`text-[10px] font-mono ${
+                                  atpSubType === sub
+                                    ? 'text-slate-900'
+                                    : subUnlocked
+                                    ? 'text-emerald-400'
+                                    : 'text-slate-500'
+                                }`}
+                              >
+                                {subUnlocked ? 'Unlocked' : 'Locked'}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            );
+          })()}
 
           {/* CHECKLIST SECTION: Admin can Select Existing OR Write New Checklist */}
           <div className="rounded-xl border border-cyan-900/40 bg-cyan-950/10 p-4 space-y-3">
@@ -968,21 +1081,32 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({
           >
             Cancel
           </button>
-          <button
-            type="button"
-            id="create-assignment-submit-btn"
-            onClick={handleSubmit}
-            disabled={
-              submitting ||
-              !equipmentId ||
-              (testStage === 'Consultant' &&
-                allEquipment.find((e) => e.id === equipmentId)?.internalTestStatus !== 'Internal Test — Passed')
-            }
-            className="flex items-center space-x-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 px-5 py-2 text-xs font-bold text-white shadow-lg shadow-cyan-500/25 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 transition-all whitespace-nowrap shrink-0"
-          >
-            <Plus className="h-4 w-4" />
-            <span>{submitting ? 'Issuing Task...' : `Issue ${testStage} Task`}</span>
-          </button>
+          {(() => {
+            const selectedEq = allEquipment.find((e) => e.id === equipmentId);
+            const liveStageMap = selectedEq
+              ? computeEquipmentATPStageWorkflowMap(selectedEq, liveTasks, liveApprovals, liveTwrs)
+              : {};
+            const stageMap = { ...(selectedEq?.atpStageWorkflowMap || {}), ...liveStageMap };
+            const currentStageState = getATPStageState(
+              stageMap,
+              atpCode,
+              atpCode === 'ATP-03' ? atpSubType : null
+            );
+            const consultantDisabled = testStage === 'Consultant' && !currentStageState?.consultantUnlocked;
+
+            return (
+              <button
+                type="button"
+                id="create-assignment-submit-btn"
+                onClick={handleSubmit}
+                disabled={submitting || !equipmentId || consultantDisabled}
+                className="flex items-center space-x-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 px-5 py-2 text-xs font-bold text-white shadow-lg shadow-cyan-500/25 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 disabled:cursor-not-allowed transition-all whitespace-nowrap shrink-0"
+              >
+                <Plus className="h-4 w-4" />
+                <span>{submitting ? 'Issuing Task...' : `Issue ${testStage} Task`}</span>
+              </button>
+            );
+          })()}
         </div>
       </div>
 

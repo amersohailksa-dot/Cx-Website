@@ -18,10 +18,13 @@ import {
   BuildingArea,
   CASActivity,
   Checklist,
+  DocumentRevisionRecord,
+  DriveFolderRecord,
   EquipmentHistoryEntry,
   EquipmentItem,
   NotificationItem,
   Project,
+  ProjectDocument,
   SystemSettings,
   TWRDocument,
   TaskAssignment,
@@ -38,7 +41,9 @@ const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
 const firebaseConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
 
 export let firebaseApp = initializeApp(firebaseConfig);
-export let firestore = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+export let firestore = firebaseConfig.firestoreDatabaseId
+  ? getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId)
+  : getFirestore(firebaseApp);
 
 export interface FirestoreDatabaseState {
   users: User[];
@@ -55,6 +60,9 @@ export interface FirestoreDatabaseState {
   executions: TestExecution[];
   approvals: AdminApproval[];
   twrDocuments: TWRDocument[];
+  projectDocuments?: ProjectDocument[];
+  documentRevisions?: DocumentRevisionRecord[];
+  driveFolders?: DriveFolderRecord[];
   testSubmissions: TestSubmissionRevision[];
   equipmentHistory: EquipmentHistoryEntry[];
   notifications: NotificationItem[];
@@ -84,7 +92,9 @@ class FirestoreService {
         const oldFs = firestore;
         const oldApp = firebaseApp;
         const nextApp = initializeApp(firebaseConfig, `mep-server-${Date.now()}`);
-        const nextFs = getFirestore(nextApp, firebaseConfig.firestoreDatabaseId);
+        const nextFs = firebaseConfig.firestoreDatabaseId
+          ? getFirestore(nextApp, firebaseConfig.firestoreDatabaseId)
+          : getFirestore(nextApp);
         firebaseApp = nextApp;
         firestore = nextFs;
         await terminate(oldFs).catch(() => {});
@@ -357,8 +367,27 @@ class FirestoreService {
         }
       });
 
+      // 17. Project Documents, Revisions & Google Drive Folder Registry
+      const projectDocuments: ProjectDocument[] = [];
+      try {
+        const projDocsSnap = await getDocs(collection(firestore, 'projectDocuments'));
+        projDocsSnap.forEach((d) => projectDocuments.push(d.data() as ProjectDocument));
+      } catch {}
+
+      const documentRevisions: DocumentRevisionRecord[] = [];
+      try {
+        const revSnap = await getDocs(collection(firestore, 'documentRevisions'));
+        revSnap.forEach((d) => documentRevisions.push(d.data() as DocumentRevisionRecord));
+      } catch {}
+
+      const driveFolders: DriveFolderRecord[] = [];
+      try {
+        const folderSnap = await getDocs(collection(firestore, 'driveFolders'));
+        folderSnap.forEach((d) => driveFolders.push(d.data() as DriveFolderRecord));
+      } catch {}
+
       console.log(
-        `[Firestore] Successfully loaded from Cloud Firestore: ${users.length} users, ${projects.length} projects, ${assignments.length} tasks, ${equipment.length} equipment units, ${twrDocuments.length} TWR docs, ${testSubmissions.length} submissions.`
+        `[Firestore] Successfully loaded from Cloud Firestore: ${users.length} users, ${projects.length} projects, ${assignments.length} tasks, ${equipment.length} equipment units, ${twrDocuments.length} TWR docs, ${projectDocuments.length} project docs, ${driveFolders.length} Drive folders.`
       );
 
       return {
@@ -376,6 +405,9 @@ class FirestoreService {
         executions,
         approvals,
         twrDocuments,
+        projectDocuments,
+        documentRevisions,
+        driveFolders,
         testSubmissions,
         equipmentHistory,
         notifications,
@@ -716,6 +748,34 @@ class FirestoreService {
 
   public async deleteEquipmentHistory(entryId: string): Promise<boolean> {
     return this.safeDeleteDoc(doc(firestore, 'casChunks', `eqhist_${entryId}`), 'deleteEquipmentHistory');
+  }
+
+  public async saveProjectDocument(docRec: ProjectDocument): Promise<boolean> {
+    return this.safeSetDoc(
+      doc(firestore, 'projectDocuments', docRec.id),
+      cleanForFirestore(docRec),
+      'saveProjectDocument'
+    );
+  }
+
+  public async deleteProjectDocument(docId: string): Promise<boolean> {
+    return this.safeDeleteDoc(doc(firestore, 'projectDocuments', docId), 'deleteProjectDocument');
+  }
+
+  public async saveDocumentRevision(rev: DocumentRevisionRecord): Promise<boolean> {
+    return this.safeSetDoc(
+      doc(firestore, 'documentRevisions', rev.id),
+      cleanForFirestore(rev),
+      'saveDocumentRevision'
+    );
+  }
+
+  public async saveDriveFolder(folder: DriveFolderRecord): Promise<boolean> {
+    return this.safeSetDoc(
+      doc(firestore, 'driveFolders', folder.id),
+      cleanForFirestore(folder),
+      'saveDriveFolder'
+    );
   }
 
   /**

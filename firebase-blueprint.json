@@ -301,6 +301,7 @@
         "allowTechnicianNotesEdit": { "type": "boolean" },
         "sessionTimeoutMinutes": { "type": "number" },
         "retentionDaysAuditLog": { "type": "number" },
+        "storageConfig": { "type": "object" },
         "updatedAt": { "type": "string", "maxLength": 64 },
         "updatedBy": { "type": "string", "maxLength": 128 }
       },
@@ -366,7 +367,27 @@
         "isLatestRevision": { "type": "boolean" },
         "approvalStatus": { "type": "string", "maxLength": 64 },
         "adminReviewerName": { "type": "string", "maxLength": 128 },
-        "approvalDateTime": { "type": "string", "maxLength": 64 }
+        "approvalDateTime": { "type": "string", "maxLength": 64 },
+        "twrReferenceNumber": { "type": "string", "maxLength": 128 },
+        "atpCode": { "type": "string", "maxLength": 32 },
+        "atpSubType": { "type": "string", "maxLength": 32 },
+        "atpName": { "type": "string", "maxLength": 256 },
+        "atpReference": { "type": "string", "maxLength": 128 },
+        "documentDate": { "type": "string", "maxLength": 64 },
+        "originalFileSize": { "type": "number" },
+        "storedFileSize": { "type": "number" },
+        "compressionApplied": { "type": "boolean" },
+        "compressionType": { "type": "string", "maxLength": 128 },
+        "compressionRatio": { "type": "number" },
+        "compressionStatus": { "type": "string", "maxLength": 64 },
+        "googleDriveFileId": { "type": "string", "maxLength": 256 },
+        "googleDriveFolderId": { "type": "string", "maxLength": 256 },
+        "googleDriveFolderPath": { "type": "string", "maxLength": 512 },
+        "googleDriveWebViewLink": { "type": "string", "maxLength": 512 },
+        "googleDriveAccountEmail": { "type": "string", "maxLength": 256 },
+        "driveSyncPending": { "type": "boolean" },
+        "replacesDocumentId": { "type": "string", "maxLength": 128 },
+        "supersededById": { "type": "string", "maxLength": 128 }
       },
       "required": ["id", "projectId", "equipmentId", "equipmentTag", "assignmentId", "originalFileName"]
     },
@@ -424,6 +445,112 @@
         "timestamp": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "equipmentId", "projectId", "action", "timestamp"]
+    },
+    "ProjectDocument": {
+      "title": "ProjectDocument",
+      "description": "Google Drive backed document record across Site Testing, TWR, and Other Project Documents",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "sectionType": { "type": "string", "enum": ["site_testing", "twr", "other_project"] },
+        "category": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "projectCode": { "type": "string", "maxLength": 64 },
+        "projectName": { "type": "string", "maxLength": 256 },
+        "discipline": { "type": "string", "maxLength": 64 },
+        "equipmentId": { "type": "string", "maxLength": 128 },
+        "equipmentName": { "type": "string", "maxLength": 256 },
+        "equipmentTag": { "type": "string", "maxLength": 128 },
+        "atpCode": { "type": "string", "maxLength": 32 },
+        "atpSubType": { "type": "string", "maxLength": 32 },
+        "atpName": { "type": "string", "maxLength": 256 },
+        "atpReference": { "type": "string", "maxLength": 128 },
+        "testStage": { "type": "string", "enum": ["Internal", "Consultant"] },
+        "assignmentId": { "type": "string", "maxLength": 128 },
+        "twrDocumentId": { "type": "string", "maxLength": 128 },
+        "twrReferenceNumber": { "type": "string", "maxLength": 128 },
+        "documentDate": { "type": "string", "maxLength": 64 },
+        "originalFileName": { "type": "string", "maxLength": 256 },
+        "fileType": { "type": "string", "maxLength": 128 },
+        "originalFileSize": { "type": "number" },
+        "storedFileSize": { "type": "number" },
+        "compressionApplied": { "type": "boolean" },
+        "compressionType": { "type": "string", "maxLength": 128 },
+        "compressionRatio": { "type": "number" },
+        "compressionStatus": { "type": "string", "maxLength": 64 },
+        "checksumSha256": { "type": "string", "maxLength": 128 },
+        "storageBackend": { "type": "string", "maxLength": 32 },
+        "storedFilePath": { "type": "string", "maxLength": 512 },
+        "logicalFolderPath": { "type": "string", "maxLength": 512 },
+        "googleDriveFileId": { "type": "string", "maxLength": 256 },
+        "googleDriveFolderId": { "type": "string", "maxLength": 256 },
+        "googleDriveFolderPath": { "type": "string", "maxLength": 512 },
+        "googleDriveWebViewLink": { "type": "string", "maxLength": 512 },
+        "googleDriveAccountEmail": { "type": "string", "maxLength": 256 },
+        "driveSyncPending": { "type": "boolean" },
+        "uploadedByUserId": { "type": "string", "maxLength": 128 },
+        "uploadedByName": { "type": "string", "maxLength": 128 },
+        "uploadedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "revisionNumber": { "type": "number" },
+        "isLatestRevision": { "type": "boolean" },
+        "replacesDocumentId": { "type": "string", "maxLength": 128 },
+        "supersededById": { "type": "string", "maxLength": 128 },
+        "approvalStatus": { "type": "string", "maxLength": 64 },
+        "remarks": { "type": "string", "maxLength": 2000 }
+      },
+      "required": ["id", "sectionType", "category", "projectId", "projectName", "originalFileName", "uploadedByUserId", "uploadedAt"]
+    },
+    "DocumentRevisionRecord": {
+      "title": "DocumentRevisionRecord",
+      "description": "Immutable revision history log for every uploaded/replaced/restored document",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "documentGroupId": { "type": "string", "maxLength": 128 },
+        "documentId": { "type": "string", "maxLength": 128 },
+        "revisionNumber": { "type": "number" },
+        "originalFileName": { "type": "string", "maxLength": 256 },
+        "fileType": { "type": "string", "maxLength": 128 },
+        "originalFileSize": { "type": "number" },
+        "storedFileSize": { "type": "number" },
+        "compressionApplied": { "type": "boolean" },
+        "compressionType": { "type": "string", "maxLength": 128 },
+        "compressionRatio": { "type": "number" },
+        "compressionStatus": { "type": "string", "maxLength": 64 },
+        "storageBackend": { "type": "string", "maxLength": 32 },
+        "storedFilePath": { "type": "string", "maxLength": 512 },
+        "logicalFolderPath": { "type": "string", "maxLength": 512 },
+        "googleDriveFileId": { "type": "string", "maxLength": 256 },
+        "googleDriveFolderId": { "type": "string", "maxLength": 256 },
+        "googleDriveFolderPath": { "type": "string", "maxLength": 512 },
+        "googleDriveWebViewLink": { "type": "string", "maxLength": 512 },
+        "uploadedByUserId": { "type": "string", "maxLength": 128 },
+        "uploadedByName": { "type": "string", "maxLength": 128 },
+        "uploadedAt": { "type": "string", "maxLength": 64 },
+        "changeReason": { "type": "string", "maxLength": 512 },
+        "restoredFromRevision": { "type": "number" },
+        "isCurrentLatest": { "type": "boolean" }
+      },
+      "required": ["id", "documentGroupId", "documentId", "revisionNumber", "originalFileName", "uploadedAt"]
+    },
+    "DriveFolderRecord": {
+      "title": "DriveFolderRecord",
+      "description": "Idempotent Google Drive folder ID registry to prevent duplicate folder creation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "pathKey": { "type": "string", "maxLength": 128 },
+        "folderName": { "type": "string", "maxLength": 256 },
+        "logicalPath": { "type": "string", "maxLength": 512 },
+        "googleDriveFolderId": { "type": "string", "maxLength": 256 },
+        "parentDriveFolderId": { "type": "string", "maxLength": 256 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "accountEmail": { "type": "string", "maxLength": 256 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "pathKey", "folderName", "logicalPath", "googleDriveFolderId", "accountEmail"]
     }
   },
   "firestore": {
@@ -510,6 +637,18 @@
     "/equipmentHistory/{historyId}": {
       "schema": "EquipmentHistoryEntry",
       "description": "Chronological equipment test & TWR audit history"
+    },
+    "/projectDocuments/{docId}": {
+      "schema": "ProjectDocument",
+      "description": "Google Drive backed document metadata across Site Testing, TWR, and Other Project Documents"
+    },
+    "/documentRevisions/{revId}": {
+      "schema": "DocumentRevisionRecord",
+      "description": "Immutable revision history entries for project and TWR documents"
+    },
+    "/driveFolders/{folderId}": {
+      "schema": "DriveFolderRecord",
+      "description": "Cached Google Drive folder IDs keyed by logical path"
     }
   }
 }

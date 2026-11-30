@@ -72,6 +72,12 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
   // TWR Upload & Preview State
   const [uploadingTwr, setUploadingTwr] = useState(false);
   const [twrRemarks, setTwrRemarks] = useState('');
+  const [twrReferenceNumber, setTwrReferenceNumber] = useState('');
+  const [twrDocumentDate, setTwrDocumentDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [uploadingDocs, setUploadingDocs] = useState(false);
+  const [uploadProgressText, setUploadProgressText] = useState<string | null>(null);
+  const [failedPhotoQueue, setFailedPhotoQueue] = useState<Array<{ file: File; error: string }>>([]);
+  const [blobPreviewUrls, setBlobPreviewUrls] = useState<Record<string, string>>({});
   const [twrPreviewModal, setTwrPreviewModal] = useState<{
     doc: TWRDocument;
     blobUrl: string;
@@ -232,6 +238,32 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
     }
   }, [liveTasks, liveApprovals, liveTwrs, liveSubmissions, assignmentId]);
 
+  // Resolve authenticated blob previews for saved Google Drive-backed photos that lack inline URLs
+  useEffect(() => {
+    let active = true;
+    const urlsToRevoke: string[] = [];
+    const loadMissingPreviews = async () => {
+      for (const p of photos) {
+        if (p.documentId && !blobPreviewUrls[p.id] && (!p.url || p.url.startsWith('/api/'))) {
+          try {
+            const blob = await api.fetchDocumentBlob(p.documentId, 'preview');
+            if (!active) return;
+            const objUrl = URL.createObjectURL(blob);
+            urlsToRevoke.push(objUrl);
+            setBlobPreviewUrls((prev) => ({ ...prev, [p.id]: objUrl }));
+          } catch {
+            // fallback to p.url if available
+          }
+        }
+      }
+    };
+    loadMissingPreviews();
+    return () => {
+      active = false;
+      urlsToRevoke.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [photos]);
+
   const handleResponseChange = (itemId: string, field: 'result' | 'measuredValue' | 'remarks', value: any) => {
     setResponses((prev) => ({
       ...prev,
@@ -244,120 +276,211 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
 
   const [compressing, setCompressing] = useState(false);
 
-  // Client-side image compression helper to ensure fast, instant upload without latency or stuck payloads
-  const compressImageFile = (file: File): Promise<{ url: string; size: number }> => {
-    return new Promise((resolve) => {
-      if (!file.type.startsWith('image/')) {
-        const reader = new FileReader();
-        reader.onload = (e) => resolve({ url: e.target?.result as string, size: file.size });
-        reader.readAsDataURL(file);
-        return;
-      }
-
+  // Read raw File as DataURL for server Smart Compression & Google Drive storage
+  const readFileAsDataUrl = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onload = (e) => {
-        const img = new Image();
-        img.onload = () => {
-          const canvas = document.createElement('canvas');
-          const MAX_WIDTH = 1280;
-          const MAX_HEIGHT = 1280;
-          let width = img.width;
-          let height = img.height;
-
-          if (width > height) {
-            if (width > MAX_WIDTH) {
-              height = Math.round((height * MAX_WIDTH) / width);
-              width = MAX_WIDTH;
-            }
-          } else {
-            if (height > MAX_HEIGHT) {
-              width = Math.round((width * MAX_HEIGHT) / height);
-              height = MAX_HEIGHT;
-            }
-          }
-
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(img, 0, 0, width, height);
-            const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
-            const size = Math.round((dataUrl.length * 3) / 4);
-            resolve({ url: dataUrl, size });
-          } else {
-            resolve({ url: img.src, size: file.size });
-          }
-        };
-        img.onerror = () => {
-          resolve({ url: (reader.result as string) || '', size: file.size });
-        };
-        img.src = reader.result as string;
-      };
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error(`Failed to read file ${file.name}`));
       reader.readAsDataURL(file);
     });
   };
 
-  // Photo Upload Handler with automatic compression for fast submission
+  // Lightweight client thumbnail (~420px) so execution record stays lean while full compressed photo lives in Drive/Cloud
+  const createCompactThumbnailUrl = (dataUrl: string): Promise<string> => {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 420;
+        let w = img.width;
+        let h = img.height;
+        if (w > h && w > maxDim) {
+          h = Math.round((h * maxDim) / w);
+          w = maxDim;
+        } else if (h >= w && h > maxDim) {
+          w = Math.round((w * maxDim) / h);
+          h = maxDim;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, w);
+        canvas.height = Math.max(1, h);
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          resolve(canvas.toDataURL('image/jpeg', 0.7));
+        } else {
+          resolve(dataUrl);
+        }
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    });
+  };
+
+  const uploadSingleSitePhoto = async (file: File, indexLabel: string): Promise<Attachment> => {
+    const contentBase64 = await readFileAsDataUrl(file);
+    const thumbUrl = await createCompactThumbnailUrl(contentBase64);
+    const res = await api.uploadDocument({
+      sectionType: 'site_testing',
+      category: 'Site Testing Photo',
+      projectId: assignment?.projectId || 'prj-01',
+      assignmentId,
+      equipmentId: assignment?.equipmentId,
+      equipmentTag: assignment?.equipmentTag,
+      equipmentName: assignment?.equipmentName,
+      discipline: assignment?.discipline,
+      atpCode: assignment?.atpCode,
+      atpSubType: assignment?.atpSubType,
+      testStage: assignment?.testStage || 'Internal',
+      originalFileName: file.name,
+      fileType: file.type || 'image/jpeg',
+      contentBase64,
+      remarks: `Site testing photo (${indexLabel}) for ${assignment?.equipmentTag || 'Equipment'}`,
+    });
+    const docRec = res.document;
+    return {
+      id: `ph-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      name: docRec.originalFileName,
+      url: thumbUrl,
+      type: docRec.fileType || 'image/jpeg',
+      sizeBytes: docRec.storedFileSize,
+      caption: `Site evidence photo for ${assignment?.equipmentTag || 'unit'}`,
+      uploadedAt: docRec.uploadedAt,
+      documentId: docRec.id,
+      googleDriveFileId: docRec.googleDriveFileId,
+      googleDriveFolderId: docRec.googleDriveFolderId,
+      googleDriveFolderPath: docRec.googleDriveFolderPath || docRec.logicalFolderPath,
+      googleDriveWebViewLink: docRec.googleDriveWebViewLink,
+      originalFileSize: docRec.originalFileSize,
+      storedFileSize: docRec.storedFileSize,
+      compressionApplied: docRec.compressionApplied,
+      compressionType: docRec.compressionType,
+      compressionRatio: docRec.compressionRatio,
+      compressionStatus: docRec.compressionStatus,
+      imageDimensions: docRec.imageDimensions,
+    };
+  };
+
+  // Real Site Photo Upload Handler routed to Smart Compression + Google Drive
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
+    setError(null);
     setCompressing(true);
+    const queuedFailures: Array<{ file: File; error: string }> = [];
+
     try {
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        const { url, size } = await compressImageFile(file);
-        const newPhoto: Attachment = {
-          id: `ph-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-          name: file.name,
-          url,
-          type: 'image/jpeg',
-          sizeBytes: size,
-          caption: `Site evidence photo #${photos.length + 1} for ${assignment?.equipmentTag}`,
-          uploadedAt: new Date().toISOString(),
-        };
-        setPhotos((prev) => [...prev, newPhoto]);
+        setUploadProgressText(`Compressing & uploading photo ${i + 1} of ${files.length}: ${file.name}`);
+        try {
+          const newPhoto = await uploadSingleSitePhoto(file, `${photos.length + i + 1}`);
+          setPhotos((prev) => [...prev, newPhoto]);
+        } catch (err: any) {
+          queuedFailures.push({ file, error: err?.message || 'Upload failed' });
+        }
+      }
+      if (queuedFailures.length > 0) {
+        setFailedPhotoQueue((prev) => [...prev, ...queuedFailures]);
+        setError(`${queuedFailures.length} photo upload(s) failed. Use Retry below or re-select files.`);
+      } else {
+        broadcastRefresh();
       }
     } finally {
       setCompressing(false);
+      setUploadProgressText(null);
+      e.target.value = '';
     }
   };
 
-  // Simulated Camera Capture preset with realistic engineering site inspection photos
-  const addSimulatedSitePhoto = (type: string) => {
-    const samplePhotos = [
-      {
-        name: `${assignment?.equipmentTag || 'EQ'}_Physical_Mounting.jpg`,
-        url: 'https://images.unsplash.com/photo-1581092160607-ee22621dd758?auto=format&fit=crop&w=800&q=80',
-        caption: 'Equipment base, spring isolators, and mechanical alignment inspected',
-      },
-      {
-        name: `${assignment?.equipmentTag || 'EQ'}_Electrical_Measurement.jpg`,
-        url: 'https://images.unsplash.com/photo-1581092335397-9583fe92d232?auto=format&fit=crop&w=800&q=80',
-        caption: 'Electrical power termination, phase balance, and insulation resistance test',
-      },
-      {
-        name: `${assignment?.equipmentTag || 'EQ'}_Nameplate_Verification.jpg`,
-        url: 'https://images.unsplash.com/photo-1581092580497-e0d23cbdf1dc?auto=format&fit=crop&w=800&q=80',
-        caption: 'Stainless steel engraved tag matching IFC drawings & CAS schedule',
-      },
-    ];
+  const handleRetryFailedPhoto = async (index: number) => {
+    const item = failedPhotoQueue[index];
+    if (!item) return;
+    setCompressing(true);
+    setUploadProgressText(`Retrying upload: ${item.file.name}`);
+    try {
+      const uploaded = await uploadSingleSitePhoto(item.file, 'retry');
+      setPhotos((prev) => [...prev, uploaded]);
+      setFailedPhotoQueue((prev) => prev.filter((_, idx) => idx !== index));
+      setError(null);
+      broadcastRefresh();
+    } catch (err: any) {
+      setFailedPhotoQueue((prev) =>
+        prev.map((entry, idx) => (idx === index ? { ...entry, error: err?.message || 'Retry failed' } : entry))
+      );
+    } finally {
+      setCompressing(false);
+      setUploadProgressText(null);
+    }
+  };
 
-    const pick = samplePhotos[photos.length % samplePhotos.length];
-    const newPhoto: Attachment = {
-      id: `ph-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      name: pick.name,
-      url: pick.url,
-      type: 'image/jpeg',
-      sizeBytes: 1024000,
-      caption: pick.caption,
-      uploadedAt: new Date().toISOString(),
-    };
-    setPhotos((prev) => [...prev, newPhoto]);
+  const handleSiteDocumentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+
+    setError(null);
+    setUploadingDocs(true);
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        setUploadProgressText(`Compressing & uploading site document ${i + 1} of ${files.length}: ${file.name}`);
+        const contentBase64 = await readFileAsDataUrl(file);
+        const res = await api.uploadDocument({
+          sectionType: 'site_testing',
+          category: 'Site Testing Document',
+          projectId: assignment?.projectId || 'prj-01',
+          assignmentId,
+          equipmentId: assignment?.equipmentId,
+          equipmentTag: assignment?.equipmentTag,
+          equipmentName: assignment?.equipmentName,
+          discipline: assignment?.discipline,
+          atpCode: assignment?.atpCode,
+          atpSubType: assignment?.atpSubType,
+          testStage: assignment?.testStage || 'Internal',
+          originalFileName: file.name,
+          fileType: file.type || 'application/pdf',
+          contentBase64,
+          remarks: `Supporting site testing document for ${assignment?.equipmentTag || 'unit'}`,
+        });
+        const docRec = res.document;
+        const att: Attachment = {
+          id: `docatt-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          name: docRec.originalFileName,
+          url: `/api/documents/${encodeURIComponent(docRec.id)}/download`,
+          type: docRec.fileType,
+          sizeBytes: docRec.storedFileSize,
+          uploadedAt: docRec.uploadedAt,
+          documentId: docRec.id,
+          googleDriveFileId: docRec.googleDriveFileId,
+          googleDriveFolderId: docRec.googleDriveFolderId,
+          googleDriveFolderPath: docRec.googleDriveFolderPath || docRec.logicalFolderPath,
+          googleDriveWebViewLink: docRec.googleDriveWebViewLink,
+          originalFileSize: docRec.originalFileSize,
+          storedFileSize: docRec.storedFileSize,
+          compressionApplied: docRec.compressionApplied,
+          compressionType: docRec.compressionType,
+          compressionRatio: docRec.compressionRatio,
+          compressionStatus: docRec.compressionStatus,
+        };
+        setDocuments((prev) => [...prev, att]);
+      }
+      broadcastRefresh();
+    } catch (err: any) {
+      setError(err?.message || 'Failed to upload supporting site testing document');
+    } finally {
+      setUploadingDocs(false);
+      setUploadProgressText(null);
+      e.target.value = '';
+    }
   };
 
   const handleRemovePhoto = (photoId: string) => {
     setPhotos((prev) => prev.filter((p) => p.id !== photoId));
+  };
+
+  const handleRemoveDocument = (docAttId: string) => {
+    setDocuments((prev) => prev.filter((d) => d.id !== docAttId));
   };
 
   const handlePhotoCaptionChange = (photoId: string, caption: string) => {
@@ -371,12 +494,7 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
     setError(null);
     setUploadingTwr(true);
     try {
-      const base64: string = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Failed to read selected TWR file'));
-        reader.readAsDataURL(file);
-      });
+      const base64 = await readFileAsDataUrl(file);
 
       const uploadedDoc = await api.uploadTWR({
         assignmentId,
@@ -384,6 +502,8 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
         fileType: file.type || 'application/pdf',
         contentBase64: base64,
         remarks: twrRemarks.trim() || undefined,
+        twrReferenceNumber: twrReferenceNumber.trim() || undefined,
+        documentDate: twrDocumentDate || undefined,
       });
 
       setTwrDocuments((prev) => [
@@ -830,35 +950,66 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
               </span>
             </div>
 
-            {/* Photo Upload Controls */}
-            <div className="flex flex-wrap gap-2 mb-4">
+            {/* Photo & Site Document Upload Controls */}
+            <div className="flex flex-wrap items-center gap-2 mb-4">
               <label className="cursor-pointer flex items-center space-x-2 rounded-lg bg-cyan-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-cyan-500 transition-all shadow-sm">
                 <Camera className="h-4 w-4" />
-                <span>Device Camera / Upload Photo</span>
+                <span>{compressing ? 'Compressing & Uploading...' : 'Upload Site Evidence Photos'}</span>
                 <input
                   type="file"
                   accept="image/*"
+                  capture="environment"
                   multiple
+                  disabled={compressing}
                   onChange={handleFileUpload}
                   className="hidden"
                 />
               </label>
 
-              <button
-                type="button"
-                onClick={() => addSimulatedSitePhoto('inspection')}
-                className="flex items-center space-x-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-700 hover:text-white transition-all"
-              >
-                <Plus className="h-3.5 w-3.5 text-cyan-400" />
-                <span>Add Site Photo Asset</span>
-              </button>
+              <label className="cursor-pointer flex items-center space-x-2 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 transition-all">
+                <Upload className="h-4 w-4 text-cyan-400" />
+                <span>{uploadingDocs ? 'Uploading Document...' : 'Attach Site Test Sheet / Doc'}</span>
+                <input
+                  type="file"
+                  accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg"
+                  multiple
+                  disabled={uploadingDocs}
+                  onChange={handleSiteDocumentUpload}
+                  className="hidden"
+                />
+              </label>
             </div>
+
+            {uploadProgressText && (
+              <div className="mb-3 flex items-center gap-2 rounded-lg border border-cyan-500/30 bg-cyan-950/30 px-3 py-2 text-xs text-cyan-300">
+                <RefreshCw className="h-3.5 w-3.5 animate-spin shrink-0" />
+                <span>{uploadProgressText}</span>
+              </div>
+            )}
+
+            {failedPhotoQueue.length > 0 && (
+              <div className="mb-3 rounded-lg border border-red-500/40 bg-red-950/30 p-3 space-y-2">
+                <div className="text-xs font-bold text-red-300">Failed Photo Uploads ({failedPhotoQueue.length}):</div>
+                {failedPhotoQueue.map((item, idx) => (
+                  <div key={idx} className="flex items-center justify-between gap-2 text-xs text-slate-300">
+                    <span className="truncate font-mono">{item.file.name} — {item.error}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleRetryFailedPhoto(idx)}
+                      className="rounded bg-red-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-red-500 shrink-0"
+                    >
+                      Retry Upload
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {/* Photos Preview Grid */}
             {photos.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
                 <ImageIcon className="mx-auto h-8 w-8 text-slate-600 mb-2" />
-                No photos attached yet. Please attach at least 3 photos (e.g. mounting base, electrical connection, meter reading).
+                No site photos uploaded yet. Upload at least 3 real inspection photos from device or camera; they are automatically compressed and archived in Google Drive.
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -869,7 +1020,7 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
                   >
                     <div className="relative h-40 w-full bg-slate-900">
                       <img
-                        src={photo.url}
+                        src={blobPreviewUrls[photo.id] || photo.url}
                         alt={photo.name}
                         referrerPolicy="no-referrer"
                         className="h-full w-full object-cover"
@@ -882,12 +1033,13 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
-                      <span className="absolute bottom-2 left-2 rounded bg-black/70 px-2 py-0.5 text-[10px] font-mono text-cyan-300">
-                        Photo #{idx + 1}
+                      <span className="absolute bottom-2 left-2 rounded bg-black/75 px-2 py-0.5 text-[10px] font-mono text-cyan-300">
+                        Photo #{idx + 1} · {((photo.storedFileSize || photo.sizeBytes) / 1024).toFixed(0)} KB
+                        {photo.compressionRatio && photo.compressionRatio > 0 ? ` (-${photo.compressionRatio}%)` : ''}
                       </span>
                     </div>
 
-                    <div className="p-2.5">
+                    <div className="p-2.5 space-y-1.5">
                       <input
                         type="text"
                         value={photo.caption || ''}
@@ -895,9 +1047,49 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
                         placeholder="Add descriptive photo caption..."
                         className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
                       />
+                      {photo.googleDriveFolderPath && (
+                        <div className="truncate font-mono text-[10px] text-slate-500" title={photo.googleDriveFolderPath}>
+                          {photo.googleDriveFileId ? 'Drive Synced: ' : 'Cloud Cache: '}
+                          {photo.googleDriveFolderPath}
+                        </div>
+                      )}
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {/* Supporting Site Testing Documents */}
+            {documents.length > 0 && (
+              <div className="mt-4 rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300 font-mono">
+                  Supporting Site Testing Documents ({documents.length})
+                </div>
+                <div className="space-y-1.5">
+                  {documents.map((docAtt) => (
+                    <div
+                      key={docAtt.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-mono font-semibold text-white truncate">{docAtt.name}</div>
+                        <div className="text-[10px] font-mono text-slate-400">
+                          {((docAtt.storedFileSize || docAtt.sizeBytes) / 1024).toFixed(1)} KB
+                          {docAtt.compressionRatio && docAtt.compressionRatio > 0 ? ` (${docAtt.compressionRatio}% saved)` : ''}
+                          {docAtt.googleDriveFolderPath ? ` · ${docAtt.googleDriveFolderPath}` : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveDocument(docAtt.id)}
+                        className="rounded p-1 text-slate-400 hover:bg-red-950/60 hover:text-red-300"
+                        title="Remove attachment"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </div>
@@ -909,10 +1101,10 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
                 <div>
                   <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono flex items-center gap-1.5">
                     <FileText className="h-4 w-4 text-indigo-400" />
-                    <span>3. TWR — Consultant Test (Cloud Document Upload)</span>
+                    <span>3. TWR — Consultant Test (Google Drive &amp; Cloud Upload)</span>
                   </h4>
                   <p className="text-xs text-slate-300 mt-0.5">
-                    Upload the signed Test Witness Request (TWR) in PDF or supported document format. Stored in cloud archive under project &amp; equipment tag.
+                    Upload the signed Test Witness Request (TWR). Signed PDFs are preserved unmodified; images &amp; unsigned PDFs are compressed cleanly.
                   </p>
                 </div>
                 <span className="text-[11px] font-mono font-semibold text-indigo-300">
@@ -931,37 +1123,59 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
                 </div>
               )}
 
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                <div className="sm:col-span-2">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                <div>
+                  <label className="block text-[10px] font-medium text-slate-400 mb-1">TWR Reference No. (Optional)</label>
                   <input
                     type="text"
-                    value={twrRemarks}
-                    onChange={(e) => setTwrRemarks(e.target.value)}
-                    placeholder="Optional TWR upload note (e.g. Signed by Consultant Witness Eng. Tariq)..."
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-400 focus:outline-none"
+                    value={twrReferenceNumber}
+                    onChange={(e) => setTwrReferenceNumber(e.target.value)}
+                    placeholder="e.g. TWR-AHU01-001"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white font-mono placeholder-slate-500 focus:border-indigo-400 focus:outline-none"
                   />
                 </div>
-                <label className="cursor-pointer flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-500 transition-colors whitespace-nowrap">
-                  {uploadingTwr ? (
-                    <>
-                      <RefreshCw className="h-4 w-4 animate-spin" />
-                      <span>Uploading TWR...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Upload className="h-4 w-4" />
-                      <span>{latestTwrDoc ? 'Upload New TWR Rev' : 'Upload TWR — Consultant Test'}</span>
-                    </>
-                  )}
+                <div>
+                  <label className="block text-[10px] font-medium text-slate-400 mb-1">Document Date</label>
                   <input
-                    id="twr-consultant-file-input"
-                    type="file"
-                    accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg"
-                    onChange={handleTwrFileUpload}
-                    disabled={uploadingTwr}
-                    className="hidden"
+                    type="date"
+                    value={twrDocumentDate}
+                    onChange={(e) => setTwrDocumentDate(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white font-mono focus:border-indigo-400 focus:outline-none"
                   />
-                </label>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-[10px] font-medium text-slate-400 mb-1">Upload Notes / Witness Remarks</label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={twrRemarks}
+                      onChange={(e) => setTwrRemarks(e.target.value)}
+                      placeholder="e.g. Witnessed by Consultant Eng. Tariq"
+                      className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-400 focus:outline-none"
+                    />
+                    <label className="cursor-pointer flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-500 transition-colors whitespace-nowrap">
+                      {uploadingTwr ? (
+                        <>
+                          <RefreshCw className="h-4 w-4 animate-spin" />
+                          <span>Uploading...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Upload className="h-4 w-4" />
+                          <span>{latestTwrDoc ? 'Upload New Rev' : 'Upload TWR'}</span>
+                        </>
+                      )}
+                      <input
+                        id="twr-consultant-file-input"
+                        type="file"
+                        accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg"
+                        onChange={handleTwrFileUpload}
+                        disabled={uploadingTwr}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                </div>
               </div>
 
               {latestTwrDoc && (
@@ -975,16 +1189,29 @@ export const TestExecutionModal: React.FC<TestExecutionModalProps> = ({ assignme
                         <span className="text-[11px] font-mono text-indigo-300">
                           Rev {latestTwrDoc.revisionNumber}
                         </span>
+                        {latestTwrDoc.twrReferenceNumber && (
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-mono text-slate-300">
+                            {latestTwrDoc.twrReferenceNumber}
+                          </span>
+                        )}
                         <span className="text-[11px] text-emerald-400 font-semibold">
                           {latestTwrDoc.approvalStatus}
                         </span>
                       </div>
                       <div className="mt-1 text-[11px] text-slate-400 font-mono truncate">
-                        Folder: {latestTwrDoc.logicalFolderPath}
+                        Folder: {latestTwrDoc.googleDriveFolderPath || latestTwrDoc.logicalFolderPath}
                       </div>
                       <div className="mt-0.5 text-[11px] text-slate-400">
                         Uploaded by {latestTwrDoc.uploadedByName} · {new Date(latestTwrDoc.uploadedAt).toLocaleString()} ·{' '}
                         <span className="font-mono tabular-nums">{(latestTwrDoc.fileSizeBytes / 1024).toFixed(1)} KB</span>
+                        {latestTwrDoc.compressionRatio && latestTwrDoc.compressionRatio > 0 ? (
+                          <span className="ml-1.5 text-emerald-400 font-mono">(-{latestTwrDoc.compressionRatio}% compressed)</span>
+                        ) : latestTwrDoc.compressionStatus === 'skipped-signed-pdf' ? (
+                          <span className="ml-1.5 text-cyan-300 font-mono">(Signed PDF preserved)</span>
+                        ) : null}
+                        <span className="ml-2 text-[10px] font-mono text-slate-500">
+                          {latestTwrDoc.googleDriveFileId && !latestTwrDoc.driveSyncPending ? '· Google Drive Synced' : '· Cloud Fallback Synced'}
+                        </span>
                       </div>
                     </div>
 
