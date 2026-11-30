@@ -6,17 +6,8 @@ import { verifyPassword } from './crypto.js';
 import { dbService } from './db.js';
 import { realtimeHub } from './realtime.js';
 import { twrStorageService } from './twrStorage.js';
-import { googleDriveService } from './driveService.js';
 
 export const apiRouter = express.Router();
-
-function extractDriveToken(req: Request): string | undefined {
-  const hdr = req.headers['x-google-drive-token'];
-  if (typeof hdr === 'string' && hdr.trim().length > 10) {
-    return hdr.trim();
-  }
-  return undefined;
-}
 
 function parseCookieToken(cookieHeader?: string): string | null {
   if (!cookieHeader) return null;
@@ -242,19 +233,6 @@ apiRouter.get('/equipment/:id/history', requireAuth, (req: Request, res: Respons
   const eqResult = dbService.getEquipmentById(req.params.id);
   if (!eqResult) return res.status(404).json({ error: 'Equipment not found' });
   return res.json(eqResult.history);
-});
-
-apiRouter.get('/equipment/:id/atp-stages', requireAuth, (req: Request, res: Response) => {
-  const eqResult = dbService.getEquipmentById(req.params.id);
-  if (!eqResult) return res.status(404).json({ error: 'Equipment not found' });
-  const stageMap = dbService.computeEquipmentATPStageWorkflowMap(eqResult.equipment);
-  return res.json({
-    equipmentId: eqResult.equipment.id,
-    equipmentTag: eqResult.equipment.tag,
-    projectId: eqResult.equipment.projectId,
-    stages: Object.values(stageMap),
-    stageMap,
-  });
 });
 
 // ==========================================
@@ -491,42 +469,10 @@ apiRouter.get('/test-submissions', requireAuth, (req: Request, res: Response) =>
 apiRouter.post('/twr/upload', requireAuth, async (req: Request, res: Response) => {
   const user = (req as any).user;
   try {
-    const driveToken = extractDriveToken(req);
-    const twrDoc = await dbService.uploadTWRDocument(user, req.body, driveToken);
+    const twrDoc = await dbService.uploadTWRDocument(user, req.body);
     return res.status(201).json(twrDoc);
   } catch (err: any) {
     return res.status(400).json({ error: err.message || 'Failed to upload TWR document.' });
-  }
-});
-
-apiRouter.post('/twr/:id/replace', requireAuth, async (req: Request, res: Response) => {
-  const user = (req as any).user;
-  try {
-    const driveToken = extractDriveToken(req);
-    const twrDoc = await dbService.replaceTWRDocument(user, req.params.id, req.body, driveToken);
-    return res.status(201).json(twrDoc);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to replace TWR document.' });
-  }
-});
-
-apiRouter.post('/twr/:id/restore', requireAuth, async (req: Request, res: Response) => {
-  const user = (req as any).user;
-  try {
-    const driveToken = extractDriveToken(req);
-    const targetRev = Number(req.body?.revisionNumber);
-    if (!targetRev || Number.isNaN(targetRev)) {
-      return res.status(400).json({ error: 'Valid target revisionNumber is required.' });
-    }
-    const result = await dbService.restoreProjectDocumentRevision(
-      user,
-      `doc-${req.params.id}`,
-      targetRev,
-      driveToken
-    );
-    return res.json(result);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to restore TWR revision.' });
   }
 });
 
@@ -551,8 +497,7 @@ apiRouter.get('/twr', requireAuth, (req: Request, res: Response) => {
 apiRouter.get('/twr/:id', requireAuth, (req: Request, res: Response) => {
   const twr = dbService.getTWRDocumentById(req.params.id);
   if (!twr) return res.status(404).json({ error: 'TWR document not found.' });
-  const revisions = dbService.getDocumentRevisions(`doc-${twr.id}`);
-  return res.json({ ...twr, revisions });
+  return res.json(twr);
 });
 
 apiRouter.get('/twr/:id/download', requireAuthWithCookie, async (req: Request, res: Response) => {
@@ -567,12 +512,11 @@ apiRouter.get('/twr/:id/download', requireAuthWithCookie, async (req: Request, r
     }
   }
 
-  const buffer = await twrStorageService.readTWRBinary(twr, extractDriveToken(req));
+  const buffer = await twrStorageService.readTWRBinary(twr);
   if (!buffer) {
     return res.status(404).json({ error: 'TWR binary file not found in cloud storage.' });
   }
 
-  dbService.logAudit(user, 'DOWNLOAD_TWR', 'TWRDocument', twr.id, `Downloaded TWR ${twr.originalFileName} (Rev ${twr.revisionNumber})`);
   res.setHeader('Content-Type', twr.fileType || 'application/octet-stream');
   res.setHeader(
     'Content-Disposition',
@@ -594,12 +538,11 @@ apiRouter.get('/twr/:id/preview', requireAuthWithCookie, async (req: Request, re
     }
   }
 
-  const buffer = await twrStorageService.readTWRBinary(twr, extractDriveToken(req));
+  const buffer = await twrStorageService.readTWRBinary(twr);
   if (!buffer) {
     return res.status(404).json({ error: 'TWR binary file not found in cloud storage.' });
   }
 
-  dbService.logAudit(user, 'PREVIEW_TWR', 'TWRDocument', twr.id, `Previewed TWR ${twr.originalFileName} (Rev ${twr.revisionNumber})`);
   res.setHeader('Content-Type', twr.fileType || 'application/pdf');
   res.setHeader(
     'Content-Disposition',
@@ -607,225 +550,6 @@ apiRouter.get('/twr/:id/preview', requireAuthWithCookie, async (req: Request, re
   );
   res.setHeader('Content-Length', String(buffer.length));
   return res.send(buffer);
-});
-
-// ==========================================
-// Google Drive Cloud Storage & Unified Document Center
-// ==========================================
-apiRouter.get('/drive/status', requireAuth, async (req: Request, res: Response) => {
-  try {
-    const status = await dbService.getDriveStatus(extractDriveToken(req));
-    return res.json(status);
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to check Google Drive status.' });
-  }
-});
-
-apiRouter.post('/drive/session-token', requireAuth, requireAdmin, async (req: Request, res: Response) => {
-  const adminUser = (req as any).user;
-  const driveToken = extractDriveToken(req) || req.body?.accessToken;
-  if (!driveToken) {
-    googleDriveService.setServerSessionUserToken(null);
-    const status = await dbService.getDriveStatus();
-    return res.json({ status });
-  }
-  try {
-    googleDriveService.setServerSessionUserToken(driveToken, req.body?.email);
-  } catch (err: any) {
-    googleDriveService.setServerSessionUserToken(null);
-    return res.status(403).json({ error: err?.message || 'Wrong Google Drive account.' });
-  }
-  const status = await dbService.getDriveStatus(driveToken);
-  if (!status.connected || (status.authMode !== 'service-account' && !status.accountMatchesDesignated)) {
-    googleDriveService.setServerSessionUserToken(null);
-    return res.status(403).json({
-      error: status.error || `Only ${status.designatedAccount} is authorized for Google Drive backups.`,
-      status,
-    });
-  }
-  dbService.logAudit(
-    adminUser,
-    'CONNECT_GOOGLE_DRIVE',
-    'GoogleDrive',
-    status.connectedEmail || 'oauth',
-    `Connected Google Drive session (${status.connectedEmail || 'verified'})`
-  );
-  return res.json({ status });
-});
-
-apiRouter.post('/drive/test', requireAuth, requireAdmin, async (req: Request, res: Response) => {
-  try {
-    const status = await dbService.getDriveStatus(extractDriveToken(req));
-    return res.json(status);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Google Drive connection test failed.' });
-  }
-});
-
-apiRouter.post('/drive/init-folders', requireAuth, requireAdmin, async (req: Request, res: Response) => {
-  const adminUser = (req as any).user;
-  try {
-    const result = await dbService.initializeProjectDriveFolders(
-      adminUser,
-      req.body?.projectId,
-      extractDriveToken(req)
-    );
-    return res.json(result);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to initialize Google Drive project folders.' });
-  }
-});
-
-apiRouter.post('/drive/sync-pending', requireAuth, requireAdmin, async (req: Request, res: Response) => {
-  const adminUser = (req as any).user;
-  try {
-    const result = await dbService.syncPendingDocumentsToDrive(adminUser, extractDriveToken(req));
-    return res.json(result);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to sync pending documents to Google Drive.' });
-  }
-});
-
-apiRouter.get('/documents/analytics', requireAuth, (req: Request, res: Response) => {
-  const user = (req as any).user;
-  const projectId = req.query.projectId as string | undefined;
-  return res.json(dbService.getDocumentAnalytics(user, projectId));
-});
-
-apiRouter.get('/documents', requireAuth, (req: Request, res: Response) => {
-  const user = (req as any).user;
-  const { sectionType, category, projectId, discipline, atpCode, testStage, equipmentTag, uploadedBy, search, latestOnly } = req.query;
-  const docs = dbService.getProjectDocuments(user, {
-    sectionType: sectionType as any,
-    category: category as string,
-    projectId: projectId as string,
-    discipline: discipline as string,
-    atpCode: atpCode as string,
-    testStage: testStage as string,
-    equipmentTag: equipmentTag as string,
-    uploadedBy: uploadedBy as string,
-    search: search as string,
-    latestOnly: latestOnly === 'true',
-  });
-  return res.json(docs);
-});
-
-apiRouter.post('/documents/upload', requireAuth, async (req: Request, res: Response) => {
-  const user = (req as any).user;
-  try {
-    const result = await dbService.uploadProjectDocument(user, req.body, extractDriveToken(req));
-    return res.status(201).json(result);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to upload document.' });
-  }
-});
-
-apiRouter.get('/documents/:id', requireAuth, (req: Request, res: Response) => {
-  const user = (req as any).user;
-  const docRec = dbService.getProjectDocumentById(req.params.id);
-  if (!docRec) return res.status(404).json({ error: 'Document not found.' });
-  if (user.role !== 'admin') {
-    const allowedProjects = new Set([user.primaryProjectId, ...(user.projectIds || [])].filter(Boolean));
-    if (allowedProjects.size > 0 && !allowedProjects.has(docRec.projectId)) {
-      return res.status(403).json({ error: 'Access denied to this document.' });
-    }
-  }
-  const revisions = dbService.getDocumentRevisions(docRec.id);
-  return res.json({ document: docRec, revisions });
-});
-
-apiRouter.get('/documents/:id/revisions', requireAuth, (req: Request, res: Response) => {
-  const user = (req as any).user;
-  const docRec = dbService.getProjectDocumentById(req.params.id);
-  if (!docRec) return res.status(404).json({ error: 'Document not found.' });
-  if (user.role !== 'admin') {
-    const allowedProjects = new Set([user.primaryProjectId, ...(user.projectIds || [])].filter(Boolean));
-    if (allowedProjects.size > 0 && !allowedProjects.has(docRec.projectId)) {
-      return res.status(403).json({ error: 'Access denied to this document.' });
-    }
-  }
-  return res.json(dbService.getDocumentRevisions(docRec.id));
-});
-
-apiRouter.get('/documents/:id/preview', requireAuthWithCookie, async (req: Request, res: Response) => {
-  const user = (req as any).user;
-  const docRec = dbService.getProjectDocumentById(req.params.id);
-  if (!docRec) return res.status(404).json({ error: 'Document not found.' });
-  if (user.role !== 'admin') {
-    const allowedProjects = new Set([user.primaryProjectId, ...(user.projectIds || [])].filter(Boolean));
-    if (allowedProjects.size > 0 && !allowedProjects.has(docRec.projectId)) {
-      return res.status(403).json({ error: 'Access denied to this document.' });
-    }
-  }
-  const buffer = await twrStorageService.readProjectDocumentBinary(docRec, extractDriveToken(req));
-  if (!buffer) {
-    return res.status(404).json({ error: 'Stored document file not found.' });
-  }
-  dbService.logAudit(user, 'PREVIEW_DOCUMENT', 'ProjectDocument', docRec.id, `Previewed ${docRec.originalFileName} (Rev ${docRec.revisionNumber})`);
-  res.setHeader('Content-Type', docRec.fileType || 'application/octet-stream');
-  res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(docRec.originalFileName)}"`);
-  res.setHeader('Content-Length', String(buffer.length));
-  return res.send(buffer);
-});
-
-apiRouter.get('/documents/:id/download', requireAuthWithCookie, async (req: Request, res: Response) => {
-  const user = (req as any).user;
-  const docRec = dbService.getProjectDocumentById(req.params.id);
-  if (!docRec) return res.status(404).json({ error: 'Document not found.' });
-  if (user.role !== 'admin') {
-    const allowedProjects = new Set([user.primaryProjectId, ...(user.projectIds || [])].filter(Boolean));
-    if (allowedProjects.size > 0 && !allowedProjects.has(docRec.projectId)) {
-      return res.status(403).json({ error: 'Access denied to this document.' });
-    }
-  }
-  const buffer = await twrStorageService.readProjectDocumentBinary(docRec, extractDriveToken(req));
-  if (!buffer) {
-    return res.status(404).json({ error: 'Stored document file not found.' });
-  }
-  dbService.logAudit(user, 'DOWNLOAD_DOCUMENT', 'ProjectDocument', docRec.id, `Downloaded ${docRec.originalFileName} (Rev ${docRec.revisionNumber})`);
-  res.setHeader('Content-Type', docRec.fileType || 'application/octet-stream');
-  res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(docRec.originalFileName)}"`);
-  res.setHeader('Content-Length', String(buffer.length));
-  return res.send(buffer);
-});
-
-apiRouter.post('/documents/:id/replace', requireAuth, async (req: Request, res: Response) => {
-  const user = (req as any).user;
-  try {
-    const result = await dbService.replaceProjectDocument(user, req.params.id, req.body, extractDriveToken(req));
-    return res.status(201).json(result);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to replace document.' });
-  }
-});
-
-apiRouter.post('/documents/:id/restore', requireAuth, async (req: Request, res: Response) => {
-  const user = (req as any).user;
-  try {
-    const targetRev = Number(req.body?.revisionNumber);
-    if (!targetRev || Number.isNaN(targetRev)) {
-      return res.status(400).json({ error: 'Valid target revisionNumber is required.' });
-    }
-    const result = await dbService.restoreProjectDocumentRevision(user, req.params.id, targetRev, extractDriveToken(req));
-    return res.json(result);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to restore document revision.' });
-  }
-});
-
-apiRouter.delete('/documents/:id', requireAuth, requireAdmin, async (req: Request, res: Response) => {
-  const adminUser = (req as any).user;
-  try {
-    const result = await dbService.deleteProjectDocument(
-      adminUser,
-      req.params.id,
-      extractDriveToken(req),
-      req.query.trashDrive !== 'false'
-    );
-    return res.json(result);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to delete document.' });
-  }
 });
 
 // ==========================================

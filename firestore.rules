@@ -6,90 +6,9 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Helpers
+    // Helper: Identifier validation for single-document target operations
     function isValidId(id) {
-      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
-    function incoming() {
-      return request.resource.data;
-    }
-
-    function existing() {
-      return resource.data;
-    }
-
-    function isValidProjectDocument(data) {
-      return data.keys().hasAll([
-          'id', 'sectionType', 'category', 'projectId', 'projectName',
-          'originalFileName', 'uploadedByUserId', 'uploadedAt'
-        ])
-        && data.keys().hasOnly([
-          'id', 'sectionType', 'category', 'projectId', 'projectCode', 'projectName',
-          'discipline', 'equipmentId', 'equipmentName', 'equipmentTag',
-          'atpCode', 'atpSubType', 'atpName', 'atpReference', 'testStage',
-          'assignmentId', 'twrDocumentId', 'twrReferenceNumber', 'documentDate',
-          'originalFileName', 'fileType', 'fileExtension',
-          'originalFileSize', 'storedFileSize', 'compressionApplied',
-          'compressionType', 'compressionRatio', 'compressionStatus',
-          'imageDimensions', 'checksumSha256', 'storageBackend',
-          'storedFilePath', 'logicalFolderPath', 'googleDriveFileId',
-          'googleDriveFolderId', 'googleDriveFolderPath', 'googleDriveWebViewLink',
-          'googleDriveAccountEmail', 'driveSyncPending', 'uploadedByUserId',
-          'uploadedByName', 'uploadedByRole', 'uploadedAt', 'updatedAt',
-          'revisionNumber', 'isLatestRevision', 'replacesDocumentId',
-          'supersededById', 'approvalStatus', 'remarks', 'tags', 'deleted'
-        ])
-        && isValidId(data.id)
-        && data.sectionType in ['site_testing', 'twr', 'other_project']
-        && data.category is string && data.category.size() > 0 && data.category.size() <= 128
-        && data.projectId is string && data.projectId.size() > 0 && data.projectId.size() <= 128
-        && data.projectName is string && data.projectName.size() > 0 && data.projectName.size() <= 256
-        && data.originalFileName is string && data.originalFileName.size() > 0 && data.originalFileName.size() <= 256
-        && data.uploadedByUserId is string && data.uploadedByUserId.size() > 0 && data.uploadedByUserId.size() <= 128
-        && data.uploadedAt is string && data.uploadedAt.size() > 0 && data.uploadedAt.size() <= 64
-        && (!('originalFileSize' in data) || (data.originalFileSize is number && data.originalFileSize >= 0))
-        && (!('storedFileSize' in data) || (data.storedFileSize is number && data.storedFileSize >= 0))
-        && (!('revisionNumber' in data) || (data.revisionNumber is number && data.revisionNumber >= 1))
-        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 20));
-    }
-
-    function isValidDocumentRevision(data) {
-      return data.keys().hasAll([
-          'id', 'documentGroupId', 'documentId', 'revisionNumber',
-          'originalFileName', 'uploadedAt'
-        ])
-        && data.keys().hasOnly([
-          'id', 'documentGroupId', 'documentId', 'revisionNumber',
-          'originalFileName', 'fileType', 'originalFileSize', 'storedFileSize',
-          'compressionApplied', 'compressionType', 'compressionRatio', 'compressionStatus',
-          'storageBackend', 'storedFilePath', 'logicalFolderPath',
-          'googleDriveFileId', 'googleDriveFolderId', 'googleDriveFolderPath',
-          'googleDriveWebViewLink', 'uploadedByUserId', 'uploadedByName',
-          'uploadedAt', 'changeReason', 'restoredFromRevision', 'isCurrentLatest'
-        ])
-        && isValidId(data.id)
-        && data.documentGroupId is string && data.documentGroupId.size() > 0 && data.documentGroupId.size() <= 128
-        && data.documentId is string && data.documentId.size() > 0 && data.documentId.size() <= 128
-        && data.revisionNumber is number && data.revisionNumber >= 1
-        && data.originalFileName is string && data.originalFileName.size() > 0 && data.originalFileName.size() <= 256
-        && data.uploadedAt is string && data.uploadedAt.size() > 0 && data.uploadedAt.size() <= 64;
-    }
-
-    function isValidDriveFolder(data) {
-      return data.keys().hasAll([
-          'id', 'pathKey', 'folderName', 'logicalPath', 'googleDriveFolderId', 'accountEmail'
-        ])
-        && data.keys().hasOnly([
-          'id', 'pathKey', 'folderName', 'logicalPath', 'googleDriveFolderId',
-          'parentDriveFolderId', 'projectId', 'accountEmail', 'createdAt', 'updatedAt'
-        ])
-        && isValidId(data.id)
-        && data.pathKey is string && data.pathKey.size() > 0 && data.pathKey.size() <= 128
-        && data.folderName is string && data.folderName.size() > 0 && data.folderName.size() <= 256
-        && data.logicalPath is string && data.logicalPath.size() > 0 && data.logicalPath.size() <= 512
-        && data.googleDriveFolderId is string && data.googleDriveFolderId.size() > 0 && data.googleDriveFolderId.size() <= 256
-        && data.accountEmail is string && data.accountEmail.size() > 0 && data.accountEmail.size() <= 256;
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
     // Test connection probe
@@ -128,7 +47,7 @@ service cloud.firestore {
       allow list: if true;
     }
 
-    // Equipment items
+    // Equipment items (844 units)
     match /equipment/{equipmentId} {
       allow get, create, update, delete: if isValidId(equipmentId);
       allow list: if true;
@@ -228,52 +147,6 @@ service cloud.firestore {
     match /equipmentHistory/{historyId} {
       allow get, create, update, delete: if isValidId(historyId);
       allow list: if true;
-    }
-
-    // Google Drive-backed Project Documents (Site Testing, TWR, Other Project Documents)
-    match /projectDocuments/{docId} {
-      allow get: if isValidId(docId);
-      allow list: if true;
-      allow create: if isValidId(docId) && isValidProjectDocument(incoming());
-      allow update: if isValidId(docId) && isValidProjectDocument(incoming())
-        && incoming().id == existing().id
-        && incoming().projectId == existing().projectId
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'approvalStatus', 'isLatestRevision', 'supersededById', 'updatedAt',
-          'storageBackend', 'storedFilePath', 'googleDriveFileId', 'googleDriveFolderId',
-          'googleDriveFolderPath', 'googleDriveWebViewLink', 'googleDriveAccountEmail',
-          'driveSyncPending', 'remarks', 'deleted'
-        ]);
-      allow delete: if isValidId(docId);
-    }
-
-    // Document Revision History (never deletable; only isCurrentLatest / Drive sync fields updatable)
-    match /documentRevisions/{revId} {
-      allow get: if isValidId(revId);
-      allow list: if true;
-      allow create: if isValidId(revId) && isValidDocumentRevision(incoming());
-      allow update: if isValidId(revId) && isValidDocumentRevision(incoming())
-        && incoming().id == existing().id
-        && incoming().documentGroupId == existing().documentGroupId
-        && incoming().documentId == existing().documentId
-        && incoming().revisionNumber == existing().revisionNumber
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'isCurrentLatest', 'storageBackend', 'storedFilePath',
-          'googleDriveFileId', 'googleDriveFolderId', 'googleDriveFolderPath',
-          'googleDriveWebViewLink'
-        ]);
-      allow delete: if false;
-    }
-
-    // Google Drive Idempotent Folder Registry
-    match /driveFolders/{folderId} {
-      allow get: if isValidId(folderId);
-      allow list: if true;
-      allow create: if isValidId(folderId) && isValidDriveFolder(incoming());
-      allow update: if isValidId(folderId) && isValidDriveFolder(incoming())
-        && incoming().id == existing().id
-        && incoming().pathKey == existing().pathKey;
-      allow delete: if false;
     }
   }
 }

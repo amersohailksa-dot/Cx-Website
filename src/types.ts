@@ -111,28 +111,6 @@ export interface UserSettings {
   updatedAt: string;
 }
 
-export type CompressionStatus =
-  | 'compressed'
-  | 'skipped-already-optimal'
-  | 'skipped-larger-output'
-  | 'skipped-signed-pdf'
-  | 'skipped-office-preserved'
-  | 'skipped-disabled'
-  | 'fallback-original';
-
-export interface StorageCompressionSettings {
-  googleDriveAccountEmail: string;
-  googleDriveRootFolderName: string;
-  googleDriveMasterFolderId?: string;
-  googleDriveSharedDriveId?: string;
-  compressionEnabled: boolean;
-  imageCompressionQuality: number;
-  imageMaxDimension: number;
-  pdfCompressionEnabled: boolean;
-  preserveSignedPdfs: boolean;
-  maxUploadSizeMb: number;
-}
-
 export interface SystemSettings {
   companyName: string;
   portalTitle: string;
@@ -144,7 +122,6 @@ export interface SystemSettings {
   requireWitnessSignoff: boolean;
   defaultLocation: string;
   safetyNotice: string;
-  storageConfig?: StorageCompressionSettings;
   updatedAt: string;
 }
 
@@ -210,28 +187,7 @@ export interface EquipmentItem {
   latestTwrDocumentId?: string;
   latestTwrFileName?: string;
   latestTwrRevision?: number;
-  atpStageWorkflowMap?: Record<string, ATPStageWorkflowState>;
   createdAt: string;
-}
-
-export interface ATPStageWorkflowState {
-  stageKey: string;
-  atpCode: ATPCode;
-  atpSubType: ATPSubType;
-  internalStatus: InternalTestStatus;
-  internalAdminDecision?: AdminApproval['decision'] | 'Pending';
-  internalAssignmentId?: string;
-  internalApprovalId?: string;
-  internalApprovedAt?: string;
-  internalApprovedByName?: string;
-  consultantUnlocked: boolean;
-  consultantUnlockReason: string;
-  consultantStatus: ConsultantTestStatus;
-  consultantAdminDecision?: AdminApproval['decision'] | 'Pending';
-  consultantAssignmentId?: string;
-  latestTwrDocumentId?: string;
-  latestTwrFileName?: string;
-  latestTwrRevision?: number;
 }
 
 export interface CASActivity {
@@ -306,18 +262,6 @@ export interface Attachment {
   sizeBytes: number;
   caption?: string;
   uploadedAt: string;
-  documentId?: string;
-  googleDriveFileId?: string;
-  googleDriveFolderId?: string;
-  googleDriveFolderPath?: string;
-  googleDriveWebViewLink?: string;
-  originalFileSize?: number;
-  storedFileSize?: number;
-  compressionApplied?: boolean;
-  compressionType?: string;
-  compressionRatio?: number;
-  compressionStatus?: CompressionStatus;
-  imageDimensions?: { width: number; height: number };
 }
 
 export interface TaskAssignment {
@@ -426,7 +370,6 @@ export interface AdminApproval {
 export interface TWRDocument {
   id: string;
   projectId: string;
-  projectCode?: string;
   projectName: string;
   buildingName?: string;
   discipline: DisciplineType | string;
@@ -435,12 +378,7 @@ export interface TWRDocument {
   equipmentName: string;
   equipmentTag: string;
   atpCode?: ATPCode | string;
-  atpSubType?: ATPSubType;
-  atpName?: string;
-  atpReference?: string;
-  twrReferenceNumber?: string;
-  documentDate?: string;
-  testType: 'Consultant Test' | 'Internal Test';
+  testType: 'Consultant Test';
   assignmentId: string;
   internalTestRecordId?: string;
   consultantTestRecordId?: string;
@@ -450,26 +388,11 @@ export interface TWRDocument {
   originalFileName: string;
   storedFilePath: string;
   logicalFolderPath: string;
-  storageBackend: 'google-drive' | 'firebase-storage' | 'firestore-blob' | 'local-file';
+  storageBackend: 'firebase-storage' | 'firestore-blob' | 'local-file';
   fileType: string;
   fileSizeBytes: number;
-  originalFileSize?: number;
-  storedFileSize?: number;
-  compressionApplied?: boolean;
-  compressionType?: string;
-  compressionRatio?: number;
-  compressionStatus?: CompressionStatus;
-  checksumSha256?: string;
-  googleDriveFileId?: string;
-  googleDriveFolderId?: string;
-  googleDriveFolderPath?: string;
-  googleDriveWebViewLink?: string;
-  googleDriveAccountEmail?: string;
-  driveSyncPending?: boolean;
   revisionNumber: number;
   isLatestRevision: boolean;
-  replacesDocumentId?: string;
-  supersededById?: string;
   approvalStatus:
     | 'Uploaded — Pending Submission'
     | 'Submitted for Consultant Review'
@@ -481,165 +404,6 @@ export interface TWRDocument {
   adminReviewerName?: string;
   approvalDateTime?: string;
   remarks?: string;
-}
-
-export type DocumentSectionType = 'site_testing' | 'twr' | 'other_project';
-
-export type DocumentCategory =
-  | 'Site Testing Photo'
-  | 'Site Testing Document'
-  | 'TWR Document'
-  | 'Commissioning Report'
-  | 'Inspection Report'
-  | 'Method Statement'
-  | 'Calibration Certificate'
-  | 'O&M Manual'
-  | 'Test Certificate'
-  | 'Handover Document'
-  | 'Other Project Document';
-
-export interface ProjectDocument {
-  id: string;
-  sectionType: DocumentSectionType;
-  category: DocumentCategory;
-  projectId: string;
-  projectCode?: string;
-  projectName: string;
-  discipline?: DisciplineType | string;
-  equipmentId?: string;
-  equipmentName?: string;
-  equipmentTag?: string;
-  atpCode?: ATPCode | string;
-  atpSubType?: ATPSubType;
-  atpName?: string;
-  atpReference?: string;
-  testStage?: TestStage;
-  assignmentId?: string;
-  twrDocumentId?: string;
-  twrReferenceNumber?: string;
-  documentDate?: string;
-  originalFileName: string;
-  fileType: string;
-  fileExtension?: string;
-  originalFileSize: number;
-  storedFileSize: number;
-  compressionApplied: boolean;
-  compressionType: string;
-  compressionRatio: number;
-  compressionStatus: CompressionStatus;
-  imageDimensions?: { width: number; height: number };
-  checksumSha256?: string;
-  storageBackend: 'google-drive' | 'firebase-storage' | 'firestore-blob' | 'local-file';
-  storedFilePath: string;
-  logicalFolderPath: string;
-  googleDriveFileId?: string;
-  googleDriveFolderId?: string;
-  googleDriveFolderPath?: string;
-  googleDriveWebViewLink?: string;
-  googleDriveAccountEmail?: string;
-  driveSyncPending?: boolean;
-  uploadedByUserId: string;
-  uploadedByName: string;
-  uploadedByRole?: UserRole;
-  uploadedAt: string;
-  updatedAt: string;
-  revisionNumber: number;
-  isLatestRevision: boolean;
-  replacesDocumentId?: string;
-  supersededById?: string;
-  approvalStatus?: string;
-  remarks?: string;
-  tags?: string[];
-  deleted?: boolean;
-}
-
-export interface DocumentRevisionRecord {
-  id: string;
-  documentGroupId: string;
-  documentId: string;
-  revisionNumber: number;
-  originalFileName: string;
-  fileType: string;
-  originalFileSize: number;
-  storedFileSize: number;
-  compressionApplied: boolean;
-  compressionType: string;
-  compressionRatio: number;
-  compressionStatus: CompressionStatus;
-  storageBackend: 'google-drive' | 'firebase-storage' | 'firestore-blob' | 'local-file';
-  storedFilePath: string;
-  logicalFolderPath: string;
-  googleDriveFileId?: string;
-  googleDriveFolderId?: string;
-  googleDriveFolderPath?: string;
-  googleDriveWebViewLink?: string;
-  uploadedByUserId: string;
-  uploadedByName: string;
-  uploadedAt: string;
-  changeReason?: string;
-  restoredFromRevision?: number;
-  isCurrentLatest: boolean;
-}
-
-export interface DriveFolderRecord {
-  id: string;
-  pathKey: string;
-  folderName: string;
-  logicalPath: string;
-  googleDriveFolderId: string;
-  parentDriveFolderId?: string;
-  projectId?: string;
-  accountEmail: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface DriveConnectionStatus {
-  designatedAccount: string;
-  connected: boolean;
-  connectedEmail?: string;
-  accountMatchesDesignated: boolean;
-  authMode: 'service-account' | 'oauth-refresh-token' | 'user-oauth-token' | 'unconfigured';
-  rootFolderName: string;
-  rootFolderId?: string;
-  pendingSyncCount: number;
-  totalDriveFiles: number;
-  quota?: {
-    limitBytes?: number;
-    usageBytes?: number;
-    usageInDriveBytes?: number;
-  };
-  lastCheckedAt: string;
-  error?: string;
-}
-
-export interface DocumentAnalyticsSummary {
-  totalDocuments: number;
-  totalRevisions: number;
-  driveSyncedCount: number;
-  pendingSyncCount: number;
-  totalOriginalBytes: number;
-  totalStoredBytes: number;
-  totalSavedBytes: number;
-  averageSavingsPercent: number;
-  bySection: {
-    site_testing: { count: number; originalBytes: number; storedBytes: number };
-    twr: { count: number; originalBytes: number; storedBytes: number };
-    other_project: { count: number; originalBytes: number; storedBytes: number };
-  };
-  byProject: {
-    projectId: string;
-    projectName: string;
-    count: number;
-    originalBytes: number;
-    storedBytes: number;
-    savedBytes: number;
-  }[];
-  byCategory: {
-    category: string;
-    count: number;
-    storedBytes: number;
-  }[];
 }
 
 export interface TestSubmissionRevision {
@@ -793,27 +557,4 @@ export function parseCASNumber(activityNumber?: string): number {
   const match = activityNumber.match(/\d+/);
   return match ? parseInt(match[0], 10) : Number.MAX_SAFE_INTEGER;
 }
-
-export function buildATPStageKey(
-  atpCode: ATPCode | string,
-  atpSubType?: ATPSubType | string | null
-): string {
-  const code = String(atpCode || '').trim().toUpperCase();
-  if (code === 'ATP-03' && (atpSubType === 'Cx' || atpSubType === 'TAB')) {
-    return `${code}:${atpSubType}`;
-  }
-  return code;
-}
-
-export function formatATPStageLabel(
-  atpCode: ATPCode | string,
-  atpSubType?: ATPSubType | string | null
-): string {
-  const code = String(atpCode || '').trim().toUpperCase();
-  if (code === 'ATP-03' && (atpSubType === 'Cx' || atpSubType === 'TAB')) {
-    return `${code} (${atpSubType})`;
-  }
-  return code;
-}
-
 

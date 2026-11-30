@@ -7,18 +7,13 @@ import {
   Check,
   CheckCircle2,
   Clock,
-  Cloud,
-  CloudOff,
   Eye,
   FileCheck2,
   FolderKanban,
-  FolderPlus,
-  HardDrive,
   HardHat,
   Info,
   Layers,
   LayoutGrid,
-  LogOut,
   MapPin,
   Moon,
   Palette,
@@ -29,38 +24,13 @@ import {
   ShieldCheck,
   Sliders,
   Sparkles,
-  UploadCloud,
   User,
   Wrench,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../services/api';
-import {
-  googleSignInForDrive,
-  initDriveAuth,
-  signOutGoogleDrive,
-} from '../services/firebase';
-import {
-  Discipline,
-  DriveConnectionStatus,
-  PriorityLevel,
-  StorageCompressionSettings,
-  SystemSettings,
-  ThemeName,
-  UserSettings,
-} from '../types';
+import { Discipline, PriorityLevel, SystemSettings, UserSettings, ThemeName } from '../types';
 import { applyCompactMode, applyTheme, THEMES_LIST, getThemeConfig, saveUserThemePermanently } from '../utils/theme';
-
-const DEFAULT_STORAGE_UI: StorageCompressionSettings = {
-  googleDriveAccountEmail: 'tac.cmsdoc@gmail.com',
-  googleDriveRootFolderName: 'T&C MANAGEMENT SYSTEM',
-  compressionEnabled: true,
-  imageCompressionQuality: 82,
-  imageMaxDimension: 1920,
-  pdfCompressionEnabled: true,
-  preserveSignedPdfs: true,
-  maxUploadSizeMb: 50,
-};
 
 export const SettingsManager: React.FC = () => {
   const { user, projects, broadcastRefresh, setSelectedProjectId } = useAuth();
@@ -104,27 +74,8 @@ export const SettingsManager: React.FC = () => {
     requireWitnessSignoff: true,
     defaultLocation: 'KAFD Building',
     safetyNotice: 'All field testing personnel must wear certified PPE: hard hat, safety glasses, high-visibility vest, and steel-toe boots.',
-    storageConfig: { ...DEFAULT_STORAGE_UI },
     updatedAt: new Date().toISOString(),
   });
-
-  // Google Drive Cloud Storage Status & Confirmation State
-  const [driveStatus, setDriveStatus] = useState<DriveConnectionStatus | null>(null);
-  const [driveLoading, setDriveLoading] = useState<boolean>(false);
-  const [driveActionConfirm, setDriveActionConfirm] = useState<'init-folders' | 'sync-pending' | null>(null);
-
-  const refreshDriveStatus = async () => {
-    if (user?.role !== 'admin') return;
-    try {
-      setDriveLoading(true);
-      const status = await api.getDriveStatus();
-      setDriveStatus(status);
-    } catch (err: any) {
-      console.warn('Drive status check failed:', err?.message);
-    } finally {
-      setDriveLoading(false);
-    }
-  };
 
   // Load saved settings from backend database
   const loadSettings = async () => {
@@ -142,15 +93,8 @@ export const SettingsManager: React.FC = () => {
       }
 
       if (user?.role === 'admin') {
-        const [sSet, dStatus] = await Promise.all([
-          api.getSystemSettings(),
-          api.getDriveStatus().catch(() => null),
-        ]);
-        setSystemSettings({
-          ...sSet,
-          storageConfig: { ...DEFAULT_STORAGE_UI, ...(sSet.storageConfig || {}) },
-        });
-        if (dStatus) setDriveStatus(dStatus);
+        const sSet = await api.getSystemSettings();
+        setSystemSettings(sSet);
       }
     } catch (err: any) {
       console.error('Failed to load settings:', err);
@@ -162,96 +106,7 @@ export const SettingsManager: React.FC = () => {
 
   useEffect(() => {
     loadSettings();
-    const unsub = initDriveAuth(
-      undefined,
-      () => {
-        if (user?.role === 'admin') {
-          api.syncDriveSessionToken(null).then((r) => setDriveStatus(r.status)).catch(() => {});
-        }
-      }
-    );
-    return () => unsub();
   }, [user]);
-
-  const handleConnectGoogleDrive = async () => {
-    setErrorMessage(null);
-    setSaveSuccess(null);
-    setDriveLoading(true);
-    try {
-      const designatedEmail =
-        systemSettings.storageConfig?.googleDriveAccountEmail || 'tac.cmsdoc@gmail.com';
-      const { email, accessToken } = await googleSignInForDrive(designatedEmail);
-      const { status } = await api.syncDriveSessionToken(accessToken, email);
-      setDriveStatus(status);
-      setSaveSuccess(`Connected Google Drive as ${status.connectedEmail || email}.`);
-      broadcastRefresh();
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Google Drive authentication failed or was cancelled.');
-    } finally {
-      setDriveLoading(false);
-    }
-  };
-
-  const handleDisconnectGoogleDrive = async () => {
-    setDriveLoading(true);
-    setErrorMessage(null);
-    try {
-      await signOutGoogleDrive();
-      const { status } = await api.syncDriveSessionToken(null);
-      setDriveStatus(status);
-      setSaveSuccess('Disconnected browser Google Drive session token.');
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Failed to disconnect Google Drive session.');
-    } finally {
-      setDriveLoading(false);
-    }
-  };
-
-  const handleTestDriveConnection = async () => {
-    setDriveLoading(true);
-    setErrorMessage(null);
-    try {
-      const status = await api.testDriveConnection();
-      setDriveStatus(status);
-      if (status.connected) {
-        setSaveSuccess(`Google Drive verified (${status.connectedEmail || status.authMode}). Root folder: ${status.rootFolderName}.`);
-      } else {
-        setErrorMessage(status.error || 'Google Drive is not connected yet. Sign in with Google Drive above.');
-      }
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Google Drive connection test failed.');
-    } finally {
-      setDriveLoading(false);
-    }
-  };
-
-  const executeConfirmedDriveAction = async () => {
-    const action = driveActionConfirm;
-    setDriveActionConfirm(null);
-    if (!action) return;
-    setDriveLoading(true);
-    setErrorMessage(null);
-    setSaveSuccess(null);
-    try {
-      if (action === 'init-folders') {
-        const res = await api.initDriveFolders();
-        setSaveSuccess(
-          `Initialized ${res.foldersCreated} Google Drive folder(s) across ${res.initializedProjects} project(s).`
-        );
-      } else if (action === 'sync-pending') {
-        const res = await api.syncPendingDriveDocs();
-        setSaveSuccess(
-          `Synced ${res.syncedCount} pending file(s) to Google Drive (${res.failedCount} failed, ${res.remainingPending} remaining).`
-        );
-      }
-      await refreshDriveStatus();
-      broadcastRefresh();
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Google Drive operation failed.');
-    } finally {
-      setDriveLoading(false);
-    }
-  };
 
   // Live execution handler for Theme changes
   const handleLiveThemeChange = (newTheme: ThemeName) => {
@@ -881,384 +736,6 @@ export const SettingsManager: React.FC = () => {
             </div>
           </div>
 
-          {/* Google Drive Cloud Storage & Smart Compression Panel */}
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 shadow-sm space-y-5">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center space-x-2.5">
-                <HardDrive className="h-4 w-4 text-cyan-400" />
-                <div>
-                  <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-                    Google Drive Cloud Storage &amp; Smart Compression
-                  </h3>
-                  <p className="text-[11px] text-slate-400">
-                    Designated Storage Account: <span className="font-mono text-emerald-400 font-semibold">{driveStatus?.designatedAccount || systemSettings.storageConfig?.googleDriveAccountEmail || 'tac.cmsdoc@gmail.com'}</span>
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {driveStatus?.connected ? (
-                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-950/60 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
-                    <Cloud className="h-3.5 w-3.5 text-emerald-400" />
-                    Connected ({driveStatus.authMode})
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-950/50 px-2.5 py-1 text-[11px] font-semibold text-amber-300">
-                    <CloudOff className="h-3.5 w-3.5 text-amber-400" />
-                    Awaiting Google Drive Sign-In
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {/* Live Connection Status Grid */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
-                <div className="text-[11px] text-slate-400">Connected Google Account</div>
-                <div className="mt-1 font-mono text-xs font-bold text-white truncate">
-                  {driveStatus?.connectedEmail || (driveStatus?.connected ? 'Service / Refresh Token' : 'Not Connected')}
-                </div>
-                {driveStatus?.connected && driveStatus.connectedEmail && !driveStatus.accountMatchesDesignated && (
-                  <div className="mt-1 text-[10px] text-amber-400">
-                    Warning: differs from {driveStatus.designatedAccount}
-                  </div>
-                )}
-              </div>
-
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
-                <div className="text-[11px] text-slate-400">Root Drive Folder</div>
-                <div className="mt-1 font-mono text-xs font-bold text-cyan-300 truncate">
-                  {driveStatus?.rootFolderName || systemSettings.storageConfig?.googleDriveRootFolderName || 'T&C MANAGEMENT SYSTEM'}
-                </div>
-                <div className="mt-1 font-mono text-[10px] text-slate-500 truncate">
-                  {driveStatus?.rootFolderId ? `ID: ${driveStatus.rootFolderId}` : 'Auto-created on first sync'}
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
-                <div className="text-[11px] text-slate-400">Cloud Sync Status</div>
-                <div className="mt-1 font-mono tabular-nums text-xs font-bold text-white">
-                  {driveStatus?.totalDriveFiles ?? 0} Synced ·{' '}
-                  <span className={(driveStatus?.pendingSyncCount ?? 0) > 0 ? 'text-amber-300' : 'text-emerald-400'}>
-                    {driveStatus?.pendingSyncCount ?? 0} Pending
-                  </span>
-                </div>
-                <div className="mt-1 text-[10px] text-slate-500">
-                  Local + Firestore fallback active
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
-                <div className="text-[11px] text-slate-400">Google Drive Quota</div>
-                {driveStatus?.quota?.limitBytes ? (
-                  <>
-                    <div className="mt-1 font-mono tabular-nums text-xs font-bold text-white">
-                      {((driveStatus.quota.usageBytes || 0) / (1024 * 1024 * 1024)).toFixed(2)} GB /{' '}
-                      {(driveStatus.quota.limitBytes / (1024 * 1024 * 1024)).toFixed(1)} GB
-                    </div>
-                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                      <div
-                        className="h-full bg-cyan-500"
-                        style={{
-                          width: `${Math.min(
-                            100,
-                            Math.round(((driveStatus.quota.usageBytes || 0) / driveStatus.quota.limitBytes) * 100)
-                          )}%`,
-                        }}
-                      />
-                    </div>
-                  </>
-                ) : (
-                  <div className="mt-1 text-xs font-mono text-slate-500">
-                    {driveStatus?.connected ? 'Unlimited / Shared Drive' : 'Connect to inspect quota'}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Official Google Sign-In & Drive Controls */}
-            <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
-              <button
-                type="button"
-                onClick={handleConnectGoogleDrive}
-                disabled={driveLoading}
-                className="gsi-material-button"
-              >
-                <div className="gsi-material-button-content-wrapper">
-                  <div className="gsi-material-button-icon">
-                    <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style={{ display: 'block' }}>
-                      <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
-                      <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
-                      <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
-                      <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
-                    </svg>
-                  </div>
-                  <span className="gsi-material-button-contents">
-                    {driveStatus?.connected ? 'Reconnect Google Drive (tac.cmsdoc@gmail.com)' : 'Sign in with Google Drive'}
-                  </span>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleTestDriveConnection}
-                disabled={driveLoading}
-                className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${driveLoading ? 'animate-spin text-cyan-400' : ''}`} />
-                <span>Test Connection</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setDriveActionConfirm('init-folders')}
-                disabled={
-                  driveLoading ||
-                  !driveStatus?.connected ||
-                  (driveStatus.authMode !== 'service-account' && !driveStatus.accountMatchesDesignated)
-                }
-                className="flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-40"
-              >
-                <FolderPlus className="h-3.5 w-3.5" />
-                <span>Initialize Project Folders</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setDriveActionConfirm('sync-pending')}
-                disabled={
-                  driveLoading ||
-                  !driveStatus?.connected ||
-                  (driveStatus.authMode !== 'service-account' && !driveStatus.accountMatchesDesignated)
-                }
-                className="flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3.5 py-2 text-xs font-semibold text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-40"
-              >
-                <UploadCloud className="h-3.5 w-3.5" />
-                <span>Sync Pending Files ({driveStatus?.pendingSyncCount ?? 0})</span>
-              </button>
-
-              {driveStatus?.authMode === 'user-oauth-token' && (
-                <button
-                  type="button"
-                  onClick={handleDisconnectGoogleDrive}
-                  disabled={driveLoading}
-                  className="ml-auto flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-950/40 px-3 py-2 text-xs font-semibold text-red-300 hover:bg-red-900/40"
-                >
-                  <LogOut className="h-3.5 w-3.5" />
-                  <span>Disconnect Session</span>
-                </button>
-              )}
-
-              <p className="w-full text-[11px] text-slate-400 pt-1">
-                Sign in strictly with <span className="font-mono text-emerald-400">{systemSettings.storageConfig?.googleDriveAccountEmail || 'tac.cmsdoc@gmail.com'}</span> (choose &quot;Use another account&quot; if Chrome defaults to a personal Gmail). Any other Google account is automatically blocked.
-              </p>
-            </div>
-
-            {/* Storage & Smart Compression Configuration */}
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 pt-1">
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">Designated Drive Account</label>
-                <input
-                  type="email"
-                  value={systemSettings.storageConfig?.googleDriveAccountEmail || 'tac.cmsdoc@gmail.com'}
-                  onChange={(e) =>
-                    setSystemSettings({
-                      ...systemSettings,
-                      storageConfig: {
-                        ...DEFAULT_STORAGE_UI,
-                        ...(systemSettings.storageConfig || {}),
-                        googleDriveAccountEmail: e.target.value,
-                      },
-                    })
-                  }
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">Google Drive Root Folder Name</label>
-                <input
-                  type="text"
-                  value={systemSettings.storageConfig?.googleDriveRootFolderName || 'T&C MANAGEMENT SYSTEM'}
-                  onChange={(e) =>
-                    setSystemSettings({
-                      ...systemSettings,
-                      storageConfig: {
-                        ...DEFAULT_STORAGE_UI,
-                        ...(systemSettings.storageConfig || {}),
-                        googleDriveRootFolderName: e.target.value,
-                      },
-                    })
-                  }
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">
-                  Optional Master Folder ID
-                </label>
-                <input
-                  type="text"
-                  value={systemSettings.storageConfig?.googleDriveMasterFolderId || ''}
-                  onChange={(e) =>
-                    setSystemSettings({
-                      ...systemSettings,
-                      storageConfig: {
-                        ...DEFAULT_STORAGE_UI,
-                        ...(systemSettings.storageConfig || {}),
-                        googleDriveMasterFolderId: e.target.value.trim() || undefined,
-                      },
-                    })
-                  }
-                  placeholder="Leave blank to use My Drive root"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white font-mono placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">
-                  Image Quality ({systemSettings.storageConfig?.imageCompressionQuality ?? 82}%)
-                </label>
-                <input
-                  type="range"
-                  min={40}
-                  max={95}
-                  value={systemSettings.storageConfig?.imageCompressionQuality ?? 82}
-                  onChange={(e) =>
-                    setSystemSettings({
-                      ...systemSettings,
-                      storageConfig: {
-                        ...DEFAULT_STORAGE_UI,
-                        ...(systemSettings.storageConfig || {}),
-                        imageCompressionQuality: Number(e.target.value),
-                      },
-                    })
-                  }
-                  className="w-full accent-cyan-500"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">Max Image Dimension (px)</label>
-                <select
-                  value={systemSettings.storageConfig?.imageMaxDimension ?? 1920}
-                  onChange={(e) =>
-                    setSystemSettings({
-                      ...systemSettings,
-                      storageConfig: {
-                        ...DEFAULT_STORAGE_UI,
-                        ...(systemSettings.storageConfig || {}),
-                        imageMaxDimension: Number(e.target.value),
-                      },
-                    })
-                  }
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-cyan-500 focus:outline-none"
-                >
-                  <option value={1280}>1280 px (Fastest Upload)</option>
-                  <option value={1600}>1600 px (Balanced)</option>
-                  <option value={1920}>1920 px (Full HD Recommended)</option>
-                  <option value={2560}>2560 px (High Detail)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">Max Upload Size (MB)</label>
-                <input
-                  type="number"
-                  min={5}
-                  max={250}
-                  value={systemSettings.storageConfig?.maxUploadSizeMb ?? 50}
-                  onChange={(e) =>
-                    setSystemSettings({
-                      ...systemSettings,
-                      storageConfig: {
-                        ...DEFAULT_STORAGE_UI,
-                        ...(systemSettings.storageConfig || {}),
-                        maxUploadSizeMb: Number(e.target.value),
-                      },
-                    })
-                  }
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-cyan-500 focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <label className="flex items-start space-x-3 rounded-xl border border-slate-800 bg-slate-950/50 p-3.5 cursor-pointer hover:bg-slate-950">
-                <input
-                  type="checkbox"
-                  checked={systemSettings.storageConfig?.compressionEnabled ?? true}
-                  onChange={(e) =>
-                    setSystemSettings({
-                      ...systemSettings,
-                      storageConfig: {
-                        ...DEFAULT_STORAGE_UI,
-                        ...(systemSettings.storageConfig || {}),
-                        compressionEnabled: e.target.checked,
-                      },
-                    })
-                  }
-                  className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-cyan-500"
-                />
-                <div>
-                  <span className="text-xs font-semibold text-white block">Smart Image &amp; File Compression</span>
-                  <span className="text-[11px] text-slate-400 block">
-                    Automatically optimizes site photos &amp; PDFs before cloud storage.
-                  </span>
-                </div>
-              </label>
-
-              <label className="flex items-start space-x-3 rounded-xl border border-slate-800 bg-slate-950/50 p-3.5 cursor-pointer hover:bg-slate-950">
-                <input
-                  type="checkbox"
-                  checked={systemSettings.storageConfig?.pdfCompressionEnabled ?? true}
-                  onChange={(e) =>
-                    setSystemSettings({
-                      ...systemSettings,
-                      storageConfig: {
-                        ...DEFAULT_STORAGE_UI,
-                        ...(systemSettings.storageConfig || {}),
-                        pdfCompressionEnabled: e.target.checked,
-                      },
-                    })
-                  }
-                  className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-cyan-500"
-                />
-                <div>
-                  <span className="text-xs font-semibold text-white block">Lossless PDF Stream Optimization</span>
-                  <span className="text-[11px] text-slate-400 block">
-                    Repacks object streams cleanly without rasterizing text or drawings.
-                  </span>
-                </div>
-              </label>
-
-              <label className="flex items-start space-x-3 rounded-xl border border-slate-800 bg-slate-950/50 p-3.5 cursor-pointer hover:bg-slate-950">
-                <input
-                  type="checkbox"
-                  checked={systemSettings.storageConfig?.preserveSignedPdfs ?? true}
-                  onChange={(e) =>
-                    setSystemSettings({
-                      ...systemSettings,
-                      storageConfig: {
-                        ...DEFAULT_STORAGE_UI,
-                        ...(systemSettings.storageConfig || {}),
-                        preserveSignedPdfs: e.target.checked,
-                      },
-                    })
-                  }
-                  className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-cyan-500"
-                />
-                <div>
-                  <span className="text-xs font-semibold text-white block">Preserve Signed PDF Integrity</span>
-                  <span className="text-[11px] text-slate-400 block">
-                    Skips re-saving digitally signed PDFs so cryptographic seals remain valid.
-                  </span>
-                </div>
-              </label>
-            </div>
-          </div>
-
           {/* Save Action Bar */}
           <div className="flex items-center justify-between rounded-2xl border border-slate-800 bg-slate-900/90 p-4 shadow-xl">
             <div className="flex items-center space-x-2 text-xs text-slate-400">
@@ -1276,52 +753,6 @@ export const SettingsManager: React.FC = () => {
             </button>
           </div>
         </form>
-      )}
-
-      {/* Explicit Confirmation Modal for Google Drive Mutating Operations */}
-      {driveActionConfirm && (
-        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-cyan-500/20 text-cyan-400 border border-cyan-500/30">
-                <HardDrive className="h-5 w-5" />
-              </div>
-              <div>
-                <h4 className="text-sm font-bold text-white">
-                  {driveActionConfirm === 'init-folders'
-                    ? 'Confirm Google Drive Folder Creation'
-                    : 'Confirm Sync of Pending Documents'}
-                </h4>
-                <p className="text-xs text-slate-400">
-                  Account: {driveStatus?.connectedEmail || driveStatus?.designatedAccount}
-                </p>
-              </div>
-            </div>
-
-            <p className="text-xs text-slate-300 leading-relaxed">
-              {driveActionConfirm === 'init-folders'
-                ? 'This will create or verify the standardized 01 - SITE TESTING DOCUMENTS, 02 - TWR DOCUMENTS, and 03 - OTHER PROJECT DOCUMENTS folders in Google Drive for all active projects.'
-                : `This will upload ${driveStatus?.pendingSyncCount ?? 0} locally cached document(s) to their structured Google Drive project folders.`}
-            </p>
-
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setDriveActionConfirm(null)}
-                className="rounded-lg border border-slate-700 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={executeConfirmedDriveAction}
-                className="rounded-lg bg-cyan-600 px-4 py-2 text-xs font-bold text-white hover:bg-cyan-500"
-              >
-                Confirm &amp; Execute
-              </button>
-            </div>
-          </div>
-        </div>
       )}
     </div>
   );
